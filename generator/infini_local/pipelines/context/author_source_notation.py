@@ -131,11 +131,18 @@ def compact_author_parent_context(context: dict[str, Any]) -> dict[str, Any]:
                 gaps = value.get("unresolved")
                 has_diagnostics = "sourceSites" in value or (
                     isinstance(gaps, list) and any(_effect_site(gap) for gap in gaps))
-            if ("parentContextNotation" in value or set(value) == {"id", "ilSites"}
-                    or set(value) == {"context", "method", "reason", "ilOffsets"}):
+            if ("parentContextNotation" in value or "byILBlock" in value or "conditionRuns" in value
+                    or "unknownMotionSites" in value or len(value) == 2 and "id" in value and "ilSites" in value
+                    or len(value) == 4 and "ilOffsets" in value and {"context", "method", "reason"} <= value.keys()):
                 return True
-            return any(collision(child) for key, child in value.items() if key not in _LITERAL_KEYS)
-        return isinstance(value, list) and any(collision(child) for child in value)
+            for key, child in value.items():
+                if isinstance(child, (dict, list)) and key not in _LITERAL_KEYS and collision(child):
+                    return True
+        elif isinstance(value, list):
+            for child in value:
+                if isinstance(child, (dict, list)) and collision(child):
+                    return True
+        return False
 
     # A future literal using our output notation cannot be distinguished from
     # a projected row by the reader. Keep the complete context literal instead.
@@ -174,7 +181,9 @@ def compact_author_parent_context(context: dict[str, Any]) -> dict[str, Any]:
             if _size(result) < _size(context):
                 selected = result
     text = compact_author_source_text(selected)
-    return _share_local_entry_condition(text) if has_long_condition else text
+    if has_long_condition:
+        text = _share_local_entry_condition(text)
+    return _compact_native_runs(text)
 
 
 _SOURCE_TEXT_READING = (
@@ -383,3 +392,168 @@ def _share_local_entry_condition(context: dict[str, Any]) -> dict[str, Any]:
         return copy.deepcopy(context)
     result["sourceTextNotation"] = ((old_reading + " ") if old_reading else "") + _ENTRY_CONDITION_READING
     return result if _size(result) < _size(context) else copy.deepcopy(context)
+
+
+# Wire-only notation, local to the row it describes. No additional lookup
+# tables and no reassignment of native source or predicate IDs.
+_RUN_READING = {
+    "byILBlock": (
+        "values.byILBlock groups adjacent IL rows as [block, [id, opcode, operand, ...inputIDs], ...]. "
+        "Each id still means [opcode, operand, inputIDs, block]. Row order is source order, not execution."
+    ),
+    "conditionRuns": (
+        "enclosingConditions.conditionRuns groups adjacent tests needing the same requiredArm. "
+        "Each listed condition requires that arm, in order, including duplicates. Other entries stay literal."
+    ),
+    "unknownMotionSites": (
+        "Each unknownMotionSites pair [program, IL offset] is a separate unknown at "
+        "prefix[program].graphCapture: effect_source_site@offset:effect_source_site_count_bound. "
+        "These extraction limits do not prove the absence of effects."
+    ),
+}
+_MOTION_PATH = re.compile(r"(.+\.attackReference\.motion\.programs)\[(0|[1-9][0-9]{0,9})\]\.graphCapture")
+_MOTION_GAP = re.compile(r"effect_source_site@(0|[1-9][0-9]{0,9}):effect_source_site_count_bound")
+
+
+def _block_values(values: Any) -> dict[str, Any] | None:
+    if not isinstance(values, dict) or len(values) < 4:
+        return None
+    blocks: list[list[Any]] = []
+    for identity, row in values.items():
+        if not isinstance(identity, str) or not isinstance(row, list) or len(row) != 4:
+            return None
+        opcode, operand, inputs, block = row
+        if (type(block) is not int or block < 0 or not isinstance(opcode, str)
+                or not isinstance(inputs, list) or not all(isinstance(v, str) for v in inputs)):
+            return None
+        if not blocks or blocks[-1][0] != block:
+            blocks.append([block])
+        blocks[-1].append([identity, opcode, operand, *inputs])
+    return {"byILBlock": blocks}
+
+
+def _condition_runs(rows: Any) -> dict[str, Any] | None:
+    if not isinstance(rows, list) or len(rows) < 3:
+        return None
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        if set(row) == {"sourceSameAs"}:
+            result.append(row)  # existing references delimit runs
+            continue
+        if (set(row) != {"condition", "requiredArm"} or not isinstance(row["condition"], str)
+                or row["requiredArm"] not in ("true", "false")):
+            return None
+        if not result or row["requiredArm"] != result[-1].get("requiredArm"):
+            result.append({"requiredArm": row["requiredArm"], "conditions": []})
+        result[-1]["conditions"].append(row["condition"])
+    return {"conditionRuns": result}
+
+
+def _motion_site(row: Any) -> tuple[str, int, int] | None:
+    if not isinstance(row, dict) or set(row) != {"sourcePath", "value"}:
+        return None
+    value = row["value"]
+    if (not isinstance(value, dict) or set(value) != {"coverage", "unresolved"}
+            or value["coverage"] != "unknown" or not isinstance(value["unresolved"], str)
+            or not isinstance(row["sourcePath"], str)):
+        return None
+    gap = _MOTION_GAP.fullmatch(value["unresolved"])
+    path = _MOTION_PATH.fullmatch(row["sourcePath"]) if gap else None
+    if not gap or not path or max(int(path[2]), int(gap[1])) > 2147483647:
+        return None
+    return path[1], int(path[2]), int(gap[1])
+
+
+def _motion_runs(rows: Any) -> list[Any] | None:
+    if not isinstance(rows, list) or len(rows) < 2:
+        return None
+    result = []
+    previous = None
+    grouped = False
+    for row in rows:
+        site = _motion_site(row)
+        if site and previous and site[0] == previous[0]:
+            if "unknownMotionSites" not in result[-1]:
+                result[-1] = {"prefix": site[0], "coverage": "unknown", "unknownMotionSites": [list(previous[1:])]}
+            result[-1]["unknownMotionSites"].append(list(site[1:]))
+            grouped = True
+        else:
+            result.append(row)
+        previous = site
+    return result if grouped else None
+
+
+def _compact_native_runs(context: dict[str, Any]) -> dict[str, Any]:
+    """Visit only the three known owner paths, never the whole dossier again."""
+    parents = context.get("parents")
+    if not isinstance(parents, dict):
+        return context
+    plans: dict[str, list[tuple[int, tuple, Any]]] = defaultdict(list)
+
+    def plan(kind: str, path: tuple, original: Any, proposal: Any) -> None:
+        if proposal is not None:
+            saved = _size(original) - _size(proposal)
+            if saved > 0:
+                plans[kind].append((saved, path, proposal))
+
+    def read(value: Any, *names: str) -> Any:
+        for name in names:
+            if not isinstance(value, dict):
+                return None
+            value = value.get(name)
+        return value
+
+    for label, parent in parents.items():
+        raw = read(parent, "packet", "raw")
+        if not isinstance(raw, dict) or "generatedParent" in raw:
+            continue
+        root = ("parents", label, "packet", "raw")
+        graph = read(raw, "item", "parentSourceGraph")
+        nodes = read(graph, "nodes")
+        if (isinstance(nodes, list) and graph.get("source") == "parent_reachable_compiled_source_graph"
+                and type(graph.get("version")) is int and graph["version"] == 1):
+            for i, node in enumerate(nodes):
+                values = read(node, "values")
+                plan("byILBlock", (*root, "item", "parentSourceGraph", "nodes", i, "values"),
+                     values, _block_values(values))
+        mechanics = raw.get("mechanics")
+        dispatch = read(mechanics, "itemRules", "nativeItemDispatchReference")
+        roots = read(dispatch, "roots")
+        if (isinstance(roots, list) and dispatch.get("source") == "conditional_native_item_dispatch_csharp"
+                and type(dispatch.get("version")) is int and dispatch["version"] == 1):
+            for i, entry in enumerate(roots):
+                records = read(entry, "records")
+                if not isinstance(records, list):
+                    continue
+                for j, record in enumerate(records):
+                    if read(record, "coverage") != "conditional_source_region_with_unresolved_inputs":
+                        continue
+                    rows = record.get("enclosingConditions")
+                    plan("conditionRuns", (*root, "mechanics", "itemRules", "nativeItemDispatchReference",
+                                           "roots", i, "records", j, "enclosingConditions"), rows, _condition_runs(rows))
+        facts = read(mechanics, "uncertainty", "sourceFacts")
+        plan("unknownMotionSites", (*root, "mechanics", "uncertainty", "sourceFacts"), facts, _motion_runs(facts))
+
+    # Copy only the edited paths: another packet or a protected tooltip can
+    # refer to the very same Python list, but must keep its literal representation.
+    def replace(root: Any, path: tuple, value: Any) -> Any:
+        if not path:
+            return value
+        edited = root.copy()
+        edited[path[0]] = replace(root[path[0]], path[1:], value)
+        return edited
+
+    guides = dict(context.get("parentContextNotation", {}))
+    for kind, entries in plans.items():
+        guide = {kind: _RUN_READING[kind]}
+        if sum(saved for saved, _, _ in entries) <= _size({"parentContextNotation": guide}):
+            continue
+        guides.update(guide)
+        for _, path, value in entries:
+            context = replace(context, path, value)
+    if not guides:
+        return context
+    return {"parentContextNotation": guides,
+            **{name: value for name, value in context.items() if name != "parentContextNotation"}}

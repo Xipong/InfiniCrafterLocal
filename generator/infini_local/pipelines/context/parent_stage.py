@@ -41,7 +41,7 @@ def _project_parent_rows(parents: dict[str, Any], project: Callable[[dict[str, A
     return result
 
 
-def _inline_single_use_native_facts(context: dict[str, Any]) -> dict[str, Any]:
+def _inline_single_use_native_facts(context: dict[str, Any], *, owned: bool = False) -> dict[str, Any]:
     """Remove indirection used once in the physical shared-fact DAG.
 
     Count each pooled body once, even when its parent has several references.
@@ -51,13 +51,13 @@ def _inline_single_use_native_facts(context: dict[str, Any]) -> dict[str, Any]:
     pool, parents = context.get("nativeSourceFacts"), context.get("parents")
     if (set(context) - {"parents", "nativeSourceFacts"} or not isinstance(pool, list)
             or not isinstance(parents, dict)):
-        return copy.deepcopy(context)
+        return context if owned else copy.deepcopy(context)
     roots = {}
     for label, row in parents.items():
         packet = row.get("packet") if isinstance(row, dict) else None
         raw = packet.get("raw") if isinstance(packet, dict) else None
         if not isinstance(raw, dict):
-            return copy.deepcopy(context)
+            return context if owned else copy.deepcopy(context)
         if "generatedParent" not in raw:
             roots[label] = raw
     counts = [0] * len(pool)
@@ -96,29 +96,29 @@ def _inline_single_use_native_facts(context: dict[str, Any]) -> dict[str, Any]:
         for raw in roots.values():
             scan(raw)
     except ValueError:
-        return copy.deepcopy(context)
+        return context if owned else copy.deepcopy(context)
     if len(visited) != len(pool):
-        return copy.deepcopy(context)
+        return context if owned else copy.deepcopy(context)
     # This special string encoding is defined only for a fact-pool entry.
     retained = [index for index, count in enumerate(counts) if count > 1
                 or isinstance(pool[index], dict) and "sourceTextValueParts" in pool[index]]
     if len(retained) == len(pool):
-        return copy.deepcopy(context)
+        return context if owned else copy.deepcopy(context)
     indices = {old: new for new, old in enumerate(retained)}
 
     def rewrite(value: Any) -> Any:
         if isinstance(value, list):
             return [rewrite(child) for child in value]
         if not isinstance(value, dict):
-            return copy.deepcopy(value)
+            return value if owned or type(value) in (str, int, float, bool, type(None)) else copy.deepcopy(value)
         index = reference(value)
         if index is not None:
             return {"sourceSameAs": indices[index]} if index in indices else rewrite(pool[index])
-        return {name: copy.deepcopy(child) if name in _LITERAL_NATIVE_FIELDS else rewrite(child)
+        return {name: (child if owned else copy.deepcopy(child)) if name in _LITERAL_NATIVE_FIELDS else rewrite(child)
                 for name, child in value.items()}
 
     result = {"parents": _project_parent_rows(
-        parents, lambda raw: copy.deepcopy(raw) if "generatedParent" in raw else rewrite(raw))}
+        parents, lambda raw: (raw if owned else copy.deepcopy(raw)) if "generatedParent" in raw else rewrite(raw))}
     if retained:
         result["nativeSourceFacts"] = [rewrite(pool[index]) for index in retained]
     # Removing one-reference wrappers and densely renumbering retained entries
@@ -238,7 +238,13 @@ def share_exact_native_parent_facts(parents: dict[str, Any]) -> dict[str, Any]:
         return found
 
     def candidate(value: Any, field: str | None = None) -> int | None:
-        if not isinstance(value, (dict, list, str)) or contains_literal(value):
+        if type(value) is str:
+            # Small scalar values can contribute to a container fingerprint
+            # but cannot form a shared fact by themselves.
+            minimum = 48 if field in {"scope", "unresolved", "unknowns", "sha256", "sourceMethodSha256"} else 128
+            if string_length(value) < minimum:
+                return None
+        elif not isinstance(value, (dict, list, str)) or contains_literal(value):
             return None
         key = fingerprint(value)
         if protected[key] or forbidden[key]:
@@ -278,7 +284,7 @@ def share_exact_native_parent_facts(parents: dict[str, Any]) -> dict[str, Any]:
                     for name, child in value.items()}
         if isinstance(value, list):
             return [visit(child) for child in value]
-        return copy.deepcopy(value)
+        return value if type(value) in (str, int, float, bool, type(None)) else copy.deepcopy(value)
 
     def visit(value: Any, field: str | None = None) -> Any:
         key = candidate(value, field)
@@ -303,7 +309,7 @@ def share_exact_native_parent_facts(parents: dict[str, Any]) -> dict[str, Any]:
         parents, lambda raw: copy.deepcopy(raw) if "generatedParent" in raw else children(raw))
     if not shared:
         return {"parents": result}
-    return _inline_single_use_native_facts({"parents": result, "nativeSourceFacts": shared})
+    return _inline_single_use_native_facts({"parents": result, "nativeSourceFacts": shared}, owned=True)
 
 
 _BRIEF_PROPERTIES = (

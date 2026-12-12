@@ -51,7 +51,8 @@ def _call_bindings(calls: list[dict[str, Any]] | None, records: dict[str, dict[s
 
 
 def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[dict[str, Any]] | None = None, *,
-                                preferred_source_records: list[str] | None = None
+                                preferred_source_records: list[str] | None = None,
+                                prepared: list[dict[str, Any]] | None = None
                                 ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
     """Prefer only explicit matching source records; all refusals preserve input facts."""
     # The independent source readers detach their own inputs. Give them only
@@ -107,12 +108,13 @@ def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[d
         # Use the real stage/exact-sharing owner, rather than summing duplicate
         # graph costs. This already-captured packet cannot re-enter compaction.
         compact, linked = _compact_model_view(reference, selection, source_calls, bindings, predicates)
-        profile = {"attackReference": pack_attack_tables(project_attack_behavior(compact))}
+        packed = pack_attack_tables(project_attack_behavior(compact))
+        profile = {"attackReference": packed}
         if source_calls is not None:
             profile["referencedProjectiles"] = {"source": "native_single_hop_projectile_references", "version": 1,
                 "sourceCalls": linked, "references": []}
         context = parent_context_for_stage({"A": {"packet": {"raw": {"directProjectile": profile}}}}, stage="author")
-        return len(json.dumps(context, ensure_ascii=False, separators=(",", ":"))), (compact, linked)
+        return len(json.dumps(context, ensure_ascii=False, separators=(",", ":"))), (compact, linked, packed)
 
     # Full methods outrank partial graphs. Collect these choices by ID without
     # copying every graph for every record; measure only genuine alternatives.
@@ -136,4 +138,9 @@ def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[d
             chosen, best_size, best_view = selection, size, view
     if best_view is None:
         return _compact_model_view(reference, chosen, source_calls, bindings, predicates)
-    return best_view
+    compact, linked, packed = best_view
+    if prepared is not None:
+        # The size comparison already built the exact attack deliverable.
+        # Its scratch Author context is detached from this value.
+        prepared.append(packed)
+    return compact, linked

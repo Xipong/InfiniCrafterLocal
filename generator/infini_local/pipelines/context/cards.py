@@ -17,6 +17,7 @@ from infini_local.pipelines.context.parents import (
     compact_projectile_profile,
     compact_vanilla_flags_for_llm,
     effective_projectile_profile_of,
+    identical_projectile_alias,
     projectile_profile_of,
     native_item_context_from_dump,
 )
@@ -114,12 +115,21 @@ def raw_parent_card_for_llm(item: dict[str, Any], *, include_visual_reference: b
     effective: dict[str, Any] = {}
     ammo: dict[str, Any] = {}
     if not gd:
-        direct = compact_projectile_profile(projectile_profile_of(item), prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
-        effective = compact_projectile_profile(effective_projectile_profile_of(item), prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
-        ammo = compact_ammo_profile(item, prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
+        direct_raw, effective_raw = projectile_profile_of(item), effective_projectile_profile_of(item)
+        direct = compact_projectile_profile(direct_raw, prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
+        alias = identical_projectile_alias(effective_raw, "directProjectile", direct_raw, direct) if not include_visual_reference else None
+        effective = alias if alias is not None else compact_projectile_profile(
+            effective_raw, prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
+        weapon_reference = None
+        if not include_visual_reference:
+            if direct:
+                weapon_reference = ("directProjectile", direct_raw, direct)
+            elif effective:
+                weapon_reference = ("effectiveProjectile", effective_raw, effective)
+        ammo = compact_ammo_profile(item, prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo,
+                                   weapon_reference=weapon_reference)
         if include_visual_reference:
-            for target, profile in ((direct, projectile_profile_of(item)),
-                                    (effective, effective_projectile_profile_of(item))):
+            for target, profile in ((direct, direct_raw), (effective, effective_raw)):
                 reference = _native_sprite_reference_for_llm(profile.get("spriteReferenceRaw"))
                 if reference and reference["source"] == "TextureAssets.Projectile":
                     target["spriteReference"] = reference

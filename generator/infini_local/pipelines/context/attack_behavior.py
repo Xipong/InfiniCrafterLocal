@@ -20,7 +20,7 @@ from infini_local.pipelines.context.attack_namespaces import (
 )
 
 from infini_local.pipelines.context.attack_expressions import (
-    _Parser, _Term, _compact_owned_attack_expressions, _render,
+    _Term, _compact_owned_attack_expressions, _render, parse_source_expression,
 )
 
 _PROGRAM_COVERAGE = "connected_source_slice; opaque_fields_calls_and_address_aliases_are_symbolic"
@@ -45,17 +45,14 @@ _NOTATION = (
 
 def _expression_names(text: str, names: dict[str, str], *, rgba_multiply: bool = False, rgba_white: bool = False) -> str:
     """Rename only parsed identifier atoms, never string literals or numeric lexemes."""
-    def visit(term: _Term) -> _Term:
-        if term.args is None:
-            return replace(term, name=names.get(term.name, term.name))
-        return replace(term, args=tuple(visit(arg) for arg in term.args))
-    tree = _Parser(text, compact=True).parse()
+    tree = parse_source_expression(text, compact=True)
     # Unknown syntax remains literal at the program boundary, including its names.
     if _render(tree, compact=True) != text:
         raise ValueError("noncanonical expression")
     def readable(term: _Term) -> _Term:
         if term.args is None:
-            return term
+            name = names.get(term.name, term.name)
+            return term if name == term.name else replace(term, name=name)
         args = tuple(readable(arg) for arg in term.args)
         # Only the exact typed array-address idiom; unknown aliases stay literal.
         if term.name in {"ldind.r4", "stind.r4"} and args:
@@ -71,9 +68,9 @@ def _expression_names(text: str, names: dict[str, str], *, rgba_multiply: bool =
             return _Term("rgba.white")
         if rgba_multiply and term.name == "Color.op_Multiply" and len(args) == 2:
             return _Term("(" + _render(args[0], compact=True) + "*" + _render(args[1], compact=True) + ")")
-        return replace(term, args=args)
+        return term if all(a is b for a, b in zip(args, term.args, strict=True)) else replace(term, args=args)
 
-    return _render(readable(visit(tree)), compact=True)
+    return _render(readable(tree), compact=True)
 
 
 def _map_expressions(program: dict, names: dict[str, str], *, preserve_unbound_opaque: bool = False,
@@ -446,7 +443,7 @@ def project_attack_behavior(reference: dict[str, Any]) -> dict[str, Any]:
                 unrecognized_selection = True
             value = chosen
             return {key: select(child) for key, child in value.items()}
-        return copy.deepcopy(value)
+        return value if type(value) in (str, int, float, bool, type(None)) else copy.deepcopy(value)
 
     selected = select(reference)
     if unrecognized_selection:

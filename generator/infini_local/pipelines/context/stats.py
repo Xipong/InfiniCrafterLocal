@@ -262,7 +262,7 @@ def parent_stat_context(raw: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, list):
             return [visit(child, source, receiver, audit_safe) for child in value]
         if not isinstance(value, dict):
-            return copy.deepcopy(value)
+            return value if type(value) in (str, int, float, bool, type(None)) else copy.deepcopy(value)
         declared = value.get("source")
         if isinstance(declared, str) and declared in {"verified_native_equipment_source_branches", "certified_native_buff_operation_fragments",
                         "certified_native_environment_reference"}:

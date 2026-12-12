@@ -29,43 +29,64 @@ from infini_local.pipelines.pipeline_runtime_constants import (
 from infini_local.services import runtime_dump_service
 
 
-def _replaced_identity_selections(original: Any, projected: Any, path: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-    """Retain producer graphs only where a C# reference replaced that graph."""
-    if isinstance(original, dict) and isinstance(projected, dict):
-        selected = original.get("identitySelected")
-        if isinstance(selected, dict) and isinstance(projected.get("nativeCSharpSourceRef"), str):
-            refusal = _identity_unresolved(original)
-            if any(key in original and key not in refusal for key in ("coverage", "unresolved")):
-                refusal["unknownRefusalEntriesOmitted"] = True
-            return [{"path": list(path), "selectedProgram": copy.deepcopy(selected), **refusal}]
-        return [row for key in original if key in projected
-                for row in _replaced_identity_selections(original[key], projected[key], (*path, key))]
-    if isinstance(original, list) and isinstance(projected, list):
-        return [row for index, (a, b) in enumerate(zip(original, projected))
-                for row in _replaced_identity_selections(a, b, (*path, index))]
-    return []
+def _replaced_identity_selections(original: Any, projected: Any) -> list[tuple[list, dict]]:
+    """Find the exact producer paths replaced by a C# reference, without copying graphs."""
+    rows = []
+    path: list[Any] = []
+
+    def scan(source: Any, view: Any) -> None:
+        if isinstance(source, dict) and isinstance(view, dict):
+            if isinstance(source.get("identitySelected"), dict) and isinstance(view.get("nativeCSharpSourceRef"), str):
+                rows.append((path.copy(), source))
+                return
+            children = ((key, value, view[key]) for key, value in source.items()
+                        if isinstance(value, (dict, list)) and key in view)
+        elif isinstance(source, list) and isinstance(view, list):
+            children = ((index, a, b) for index, (a, b) in enumerate(zip(source, view))
+                        if isinstance(a, (dict, list)))
+        else:
+            return
+        for key, a, b in children:
+            path.append(key)
+            scan(a, b)
+            path.pop()
+
+    scan(original, projected)
+    return rows
 
 
 def _present_replaced_identity_selections(original: dict[str, Any], projected: dict[str, Any]) -> list[dict[str, Any]]:
-    rows = _replaced_identity_selections(original, projected)
-    if not rows:
-        return rows
-    # Reuse the existing producer-validated Author projection. Unknown shapes
-    # contribute their explicit refusal only, not arbitrary diagnostic payloads.
-    behavior = project_attack_behavior(original)
-    # This is a gameplay projection, not a second copy of the entire producer
-    # capture. Keep source order, conditions and linked expressions intact.
-    notation = {key: copy.deepcopy(behavior[key]) for key in ("identityPredicates", "units") if key in behavior}
-    for row in rows:
-        value: Any = behavior
-        for part in row["path"]:
-            if isinstance(value, dict) and part in value:
-                value = value[part]
-            elif isinstance(value, list) and type(part) is int and 0 <= part < len(value):
-                value = value[part]
-            else:
-                value = None
-                break
+    requested = _replaced_identity_selections(original, projected)
+    if not requested:
+        return []
+    # This supplement only presents the proved identity graphs just replaced
+    # by C#. Unrelated source graphs are already handled by the main view.
+    # The geometry projection additionally owns collision-level siblings.
+    if any(not path or path[0] == "collision" for path, _ in requested):
+        behavior = project_attack_behavior(original)
+        values = []
+        for path, _ in requested:
+            value: Any = behavior
+            for part in path:
+                try:
+                    value = value[part] if isinstance(value, (dict, list)) else None
+                except (KeyError, IndexError, TypeError):
+                    value = None
+            values.append(value)
+    else:
+        behavior = project_attack_behavior({
+            **{key: original[key] for key in ("source", "version", "identityPredicates", "units",
+                                             "sourceMethods", "behaviorView", "expressionNotation") if key in original},
+            "programs": [source for _, source in requested],
+        })
+        values = behavior["programs"]
+    notation = {key: behavior[key] for key in ("identityPredicates", "units") if key in behavior}
+    rows = []
+    for (path, source), value in zip(requested, values, strict=True):
+        refusal = _identity_unresolved(source)
+        if any(key in source and key not in refusal for key in ("coverage", "unresolved")):
+            refusal["unknownRefusalEntriesOmitted"] = True
+        row = {"path": path, **refusal}
         receipt = value.get("identitySelection") if isinstance(value, dict) else None
         if isinstance(receipt, dict) and receipt.get("forCapturedIdentity") is True:
             row["selectedProgram"], omitted = _gameplay_identity_program(value)
@@ -81,9 +102,10 @@ def _present_replaced_identity_selections(original: dict[str, Any], projected: d
         else:
             # Unknown future producer shapes are not certified source views.
             # Keep the refusal, not an unbounded diagnostic payload.
-            nested = _identity_unresolved(row["selectedProgram"])
+            nested = _identity_unresolved(source["identitySelected"])
             row["selectedProgram"] = {**nested, "projectionUnresolved": "identity_selection_shape_not_projected"}
             row["projection"] = "unrecognized_identity_selection_omitted"
+        rows.append(row)
     return rows
 
 
@@ -315,7 +337,8 @@ def _compact_attack_source(reference: dict[str, Any], references: Any, *,
     """Request-local reuse of pure source projection, never projectile envelopes.
 
     Keep JSON member order and scalar types in the key. Unsupported Python
-    values bypass reuse. Cache entries and each delivery have separate ownership.
+    values bypass reuse. A JSON snapshot keeps cached results immutable without
+    maintaining a second detached Python graph.
     Verified mechanics supplements use this projection after the cache seam.
     """
     readable = references is None or known_projectile_references(references)
@@ -338,27 +361,30 @@ def _compact_attack_source(reference: dict[str, Any], references: Any, *,
             pass
         if key is not None and key in memo:
             try:
-                return copy.deepcopy(memo[key])
-            except RecursionError:
+                attack, linked, selections = json.loads(memo[key])
+                return attack, linked, selections
+            except (TypeError, ValueError, RecursionError):
                 key = None
     original = reference
     linked_calls = None
     selected = None
+    prepared: list[dict[str, Any]] = []
     if "nativeCSharpSource" in reference and readable:
-        reference, linked_calls = (native_csharp_source_for_llm(reference, calls, preferred_source_records=preferred_source_records)
-                                 if preferred_source_records else native_csharp_source_for_llm(reference, calls))
+        reference, linked_calls = native_csharp_source_for_llm(
+            reference, calls, preferred_source_records=preferred_source_records or None, prepared=prepared)
         if (not prefer_readable_source and "nativeCSharpSourceReading" in reference
                 and "nativeCSharpSourceReading" not in original):
             reference = copy.deepcopy(original)
             reference.pop("nativeCSharpSource")
             linked_calls = None
+            prepared.clear()
         if has_mechanics:
             selected = _present_replaced_identity_selections(original, reference)
-    result = (pack_attack_tables(project_attack_behavior(reference)), linked_calls, selected)
+    result = (prepared[0] if prepared else pack_attack_tables(project_attack_behavior(reference)), linked_calls, selected)
     if key is not None:
         try:
-            memo[key] = copy.deepcopy(result)
-        except RecursionError:
+            memo[key] = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
             pass
     return result
 
@@ -422,27 +448,36 @@ def compact_projectile_profile(proj: dict[str, Any], *, include_references: bool
     if isinstance(proj.get("collisionReference"), dict):
         out["collisionReference"] = copy.deepcopy(proj["collisionReference"])
     if include_references and isinstance(proj.get("referencedProjectiles"), dict):
-        references = copy.deepcopy(proj["referencedProjectiles"])
+        raw_references = proj["referencedProjectiles"]
         if linked_calls is not None:
             # Compact source locations omit diagnostic tokens. Keep each raw
             # call's own MethodDef until child selection; never reconstruct it
             # from a same-name method or carry it into the final model view.
             if has_mechanics:
-                for original, linked in zip(references["sourceCalls"], linked_calls, strict=True):
+                for original, linked in zip(raw_references["sourceCalls"], linked_calls, strict=True):
                     if isinstance(original, dict) and "metadataToken" in original:
                         linked["metadataToken"] = original["metadataToken"]
-            references["sourceCalls"] = linked_calls
         # Producer-owned bounded graph facts; no catalog lookup, ID inference or new
         # gameplay choice. Unknown/future envelopes stay literal.
-        if known_projectile_references(references):
-            for reference in references["references"]:
+        if known_projectile_references(raw_references):
+            children = []
+            for reference in raw_references["references"]:
                 if (isinstance(reference.get("profile"), dict)
                         and reference["profile"].get("unavailable") is not True
                         and ("referencedProjectiles" not in reference["profile"]
-                             or references.get("source") == "native_bounded_projectile_references"
+                             or raw_references.get("source") == "native_bounded_projectile_references"
                              and known_projectile_references(reference["profile"]["referencedProjectiles"]))):
-                    reference["profile"] = compact_projectile_profile(reference["profile"], include_references=True,
+                    profile = compact_projectile_profile(reference["profile"], include_references=True,
                         prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
+                    children.append({field: profile if field == "profile" else copy.deepcopy(value)
+                                     for field, value in reference.items()})
+                else:
+                    children.append(copy.deepcopy(reference))
+            references = {field: children if field == "references"
+                          else linked_calls if field == "sourceCalls" and linked_calls is not None
+                          else copy.deepcopy(value) for field, value in raw_references.items()}
+        else:
+            references = copy.deepcopy(raw_references)
         out["referencedProjectiles"] = references
     # Do not let hiding redundant aiStyle turn a conflicting capture into a
     # valid identity for pruning. Preserve just that conflict as literal evidence.
@@ -462,8 +497,41 @@ def _compact_ammo_item_source(value: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def identical_projectile_alias(value: dict[str, Any], reference_key: str, original: dict[str, Any],
+                               compact: dict[str, Any]) -> dict[str, Any] | None:
+    """Prove an alias before projecting a repeated native graph."""
+    if not value or not original or not any(_compact_keep(compact.get(k)) for k in ("type", "internalName", "sourceMod")):
+        return None
+    # These three root flags are capture bookkeeping, not compact profile
+    # inputs. Root source is retained separately, as in the final alias pass.
+    ignored = {"source", "fromLiveWireRaw", "fromRuntimeDump", "fromItemShoot", "textureMetrics"}
+    keys = value.keys() - ignored
+    if keys != original.keys() - ignored:
+        return None
+
+    try:
+        unequal_objects = any(value[key] != original[key] for key in keys)
+        if unequal_objects:
+            return None
+        # Python equality loses type/negative-zero distinctions and nested
+        # member order; JSON alone would merge tuples with arrays. Require both.
+        order = [key for key in value if key in keys]
+        encode = lambda obj: json.dumps([obj[key] for key in order], ensure_ascii=False,
+                                        separators=(",", ":"), allow_nan=False)
+        if encode(value) != encode(original):
+            return None
+    except (TypeError, ValueError, RecursionError):
+        return None
+    alias = {"sameAs": f"raw.{reference_key}"}
+    provenance = _compact_raw_value(value.get("source"))
+    if _compact_keep(provenance):
+        alias["source"] = provenance
+    return alias
+
+
 def compact_ammo_profile(item: dict[str, Any], *, prefer_readable_source: bool = True,
-                         attack_source_memo: dict[str, Any] | None = None) -> dict[str, Any]:
+                         attack_source_memo: dict[str, Any] | None = None,
+                         weapon_reference: tuple[str, dict[str, Any], dict[str, Any]] | None = None) -> dict[str, Any]:
     ap = ammo_profile_of(item)
     if not isinstance(ap, dict) or not ap:
         return {}
@@ -486,7 +554,9 @@ def compact_ammo_profile(item: dict[str, Any], *, prefer_readable_source: bool =
         out["ammoItemRaw"] = _compact_ammo_item_source(ap["ammoItemRaw"])
     for key in ("projectileRaw", "weaponShootFieldProjectileRaw"):
         if isinstance(ap.get(key), dict):
-            out[key] = compact_projectile_profile(ap[key], prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
+            alias = identical_projectile_alias(ap[key], *weapon_reference) if weapon_reference else None
+            out[key] = alias if alias is not None else compact_projectile_profile(
+                ap[key], prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
     # These are already bounded observations from the native producer, not a
     # selected/best ammo or a replacement for the weapon's own shoot identity.
     # Keep order and multiplicity, and keep an observed empty inventory distinct

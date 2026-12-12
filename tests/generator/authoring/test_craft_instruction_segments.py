@@ -32,7 +32,9 @@ def test_author_builds_complete_instruction_and_user_segments(monkeypatch):
     assert [m["role"] for m in first["messages"]] == ["system", "developer", "user"]
     instructions = json.loads(first["messages"][1]["content"])
     data = json.loads(first["messages"][2]["content"])
-    assert set(instructions) == set(author._AUTHOR_CACHE_PREFIX_KEYS)
+    assert set(instructions) == {
+        "priorityHeader", "runtimeProgramInvariants", "runtimeCapabilityContract", "requiredJsonShape",
+    }
     assert {**instructions, **data} == json.loads(dossier)
     assert set(data) == {"recipeKey", "parentBriefRule", "parentBriefs", "parents", "balanceCorridor", "sourceWireUnits"}
     assert first["messages"][:2] == second["messages"][:2]

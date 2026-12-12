@@ -9,7 +9,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
 from typing import Any, Callable
 
 _BINARY = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
@@ -144,6 +144,17 @@ class _Parser:
         return term
 
 
+@lru_cache(maxsize=2048)
+def _parse_short_source(text: str, compact: bool) -> _Term:
+    return _Parser(text, compact).parse()
+
+
+def parse_source_expression(text: str, compact: bool) -> _Term:
+    # Grammar trees are immutable. Reuse short expressions across unrelated
+    # recipes; don't retain bodies, actor selections or request payloads.
+    return _parse_short_source(text, compact) if len(text) <= 256 else _Parser(text, compact).parse()
+
+
 def _render(term: _Term, compact: bool) -> str:
     if term.args is None:
         return term.name
@@ -167,14 +178,14 @@ def _render(term: _Term, compact: bool) -> str:
 
 def _restore(text: str) -> str:
     try:
-        return _render(_Parser(text, compact=True).parse(), compact=False)
+        return _render(parse_source_expression(text, compact=True), compact=False)
     except (ValueError, IndexError, RecursionError):
         return text
 
 
 def _pretty(text: str) -> str:
     try:
-        tree = _Parser(text, compact=False).parse()
+        tree = parse_source_expression(text, compact=False)
         if _render(tree, compact=False) != text:
             return text
         return _render(tree, compact=True)
