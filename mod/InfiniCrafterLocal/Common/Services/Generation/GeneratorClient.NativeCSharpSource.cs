@@ -307,6 +307,8 @@ public sealed partial class GeneratorClient
         internal readonly int Nodes, Characters;
         private CSharpRendered original;
         private bool originalHasLocations;
+        internal CSharpRendered GetOriginal(bool includeLocations) => includeLocations ? Original : original;
+
         internal CSharpRendered Original
         {
             get
@@ -354,7 +356,15 @@ public sealed partial class GeneratorClient
         public void Dispose() { }
     }
 
-    private sealed record CSharpLocation(int Start, int End, int StartLine, int EndLine);
+    private readonly record struct CSharpLocation(int Start, int End, int StartLine, int EndLine)
+    {
+        internal bool IsCloserThan(CSharpLocation other)
+        {
+            if (other.StartLine == 0) return true; // Source coordinates are 1-based.
+            int width = End - Start, otherWidth = other.End - other.Start;
+            return width != otherWidth ? width < otherWidth : EndLine - StartLine < other.EndLine - other.StartLine;
+        }
+    }
     private sealed record CSharpRendered(string Code, CSharpLocation[] Locations);
     private sealed record CSharpGuard(IfElseStatement Branch, string Field, int Literal, int Offset);
     private sealed record CSharpProgram(JsonObject Row, object[] Path);
@@ -415,6 +425,45 @@ public sealed partial class GeneratorClient
                     locations.Add(new(instruction.StartILOffset, instruction.EndILOffset, part.StartLocation.Line, part.EndLocation.Line));
         }
         return new(output.ToString(), locations.Distinct().ToArray());
+    }
+
+    // Each IL span only competes for the requested offsets inside [start, end).
+    // Prefer the narrowest IL range, then fewest lines, then first in source order.
+    // Offsets are distinct and sorted by the record owner, including specialized views.
+    private static JsonArray MapCSharpLocations(IReadOnlyList<CSharpRendered> rows, int[] offsets,
+        CancellationToken cancellation, int lineOffset = 0, ISet<int>? excluded = null)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var result = new JsonArray();
+        if (offsets.Length == 0) return result;
+        var best = new CSharpLocation[offsets.Length];
+        for (int row = 0; row < rows.Count; row++)
+        {
+            if (row > 0) lineOffset += rows[row - 1].Code.Count(character => character == '\n') + 1;
+            foreach (var span in rows[row].Locations)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (span.End <= offsets[0] || span.Start > offsets[^1]) continue;
+                int index = Array.BinarySearch(offsets, span.Start);
+                if (index < 0) index = ~index;
+                for (; index < offsets.Length && offsets[index] < span.End; index++)
+                {
+                    ref var previous = ref best[index];
+                    if (span.IsCloserThan(previous))
+                        previous = new(span.Start, span.End, span.StartLine + lineOffset, span.EndLine + lineOffset);
+                }
+            }
+        }
+        for (int i = 0; i < offsets.Length; i++)
+        {
+            var link = new JsonObject { ["ilOffset"] = offsets[i] };
+            // Exclusion takes precedence over coarse enclosing-node ranges.
+            if (excluded?.Contains(offsets[i]) == true) link["unresolved"] = "excluded_by_identity_proof";
+            else if (best[i].StartLine == 0) link["unresolved"] = "decompiler_source_location_unavailable";
+            else { link["startLine"] = best[i].StartLine; link["endLine"] = best[i].EndLine; }
+            result.Add(link);
+        }
+        return result;
     }
 
     private static NativeCSharpModule GetVerifiedNativeCSharpModule(MethodInfo method, CancellationToken cancellation)
@@ -500,10 +549,26 @@ public sealed partial class GeneratorClient
         }
     }
 
-    private static IEnumerable<CSharpProgram> CSharpPrograms(JsonNode? value, object[] path)
+    private static CSharpProgram[] CSharpPrograms(JsonNode? value, object[] prefix)
     {
-        if (value is JsonObject row)
+        // Most nodes are observations, literals or evidence, not source owners.
+        // Snapshot only published paths; sibling visits share the traversal stack.
+        var programs = new List<CSharpProgram>();
+        var path = new List<object>(prefix);
+        void Visit(JsonNode? node)
         {
+            if (node is JsonArray array)
+            {
+                for (int index = 0; index < array.Count; index++)
+                {
+                    if (array[index] is not (JsonObject or JsonArray)) continue;
+                    path.Add(index);
+                    Visit(array[index]);
+                    path.RemoveAt(path.Count - 1);
+                }
+                return;
+            }
+            if (node is not JsonObject row) return;
             bool program = row["method"] is JsonValue methodName && methodName.TryGetValue<string>(out _)
                 && row["sourceMethodSha256"] is JsonValue methodHash && methodHash.TryGetValue<string>(out _)
                 && row["sourceModuleVersionId"] is JsonValue moduleId && moduleId.TryGetValue<string>(out _)
@@ -512,20 +577,20 @@ public sealed partial class GeneratorClient
             // publish overlapping replacement paths. Independent predicate-source
             // callees remain separate; their parent cannot swallow their bodies.
             if (program && row["predicateSources"] is not JsonArray { Count: > 0 })
-                yield return new(row, path);
+                programs.Add(new(row, path.ToArray()));
             foreach (var pair in row)
             {
-                // Author derives draw motifs from the established graph before
-                // omitting draw. Presentation stages also consume that graph;
-                // this gameplay source view must never take ownership of it.
-                if (path.Length == 0 && pair.Key is "draw" or "lifecycle" or "interactionSources") continue;
+                if (pair.Value is not (JsonObject or JsonArray)) continue;
+                // Draw and other non-gameplay owners are not replaceable here.
+                if (path.Count == 0 && pair.Key is "draw" or "lifecycle" or "interactionSources") continue;
                 if (pair.Key is "sourceMethods" or "nativeCSharpSource" || program && pair.Key == "identitySelected") continue;
-                foreach (var child in CSharpPrograms(pair.Value, path.Append((object)pair.Key).ToArray())) yield return child;
+                path.Add(pair.Key);
+                Visit(pair.Value);
+                path.RemoveAt(path.Count - 1);
             }
         }
-        else if (value is JsonArray array)
-            for (int index = 0; index < array.Count; index++)
-                foreach (var child in CSharpPrograms(array[index], path.Append((object)index).ToArray())) yield return child;
+        Visit(value);
+        return programs.ToArray();
     }
 
     private static bool CSharpProgramMatches(JsonObject row, MethodInfo method)
@@ -774,12 +839,12 @@ public sealed partial class GeneratorClient
     {
         cancellation.ThrowIfCancellationRequested();
         var method = document.Method;
-        var conditionalEnds = CSharpConditionalEnds(method);
         var windows = CSharpIdentityWindows(programs);
         var guards = new List<CSharpGuard>(); var rendered = new List<CSharpRendered>();
         var unresolved = new JsonArray(); string coverage;
         if (windows.Length > 0)
         {
+            var conditionalEnds = CSharpConditionalEnds(method);
             var candidates = document.Tree.Descendants.OfType<IfElseStatement>().Select(branch => ReadCSharpRegionGuard(branch, conditionalEnds)).OfType<CSharpGuard>()
                 .Where(guard => guard.Field == "type" && guard.Literal == type || guard.Field == "aiStyle" && guard.Literal == style).ToArray();
             var selectedTrueArms = candidates.Select(candidate => (AstNode)candidate.Branch.TrueStatement).ToHashSet();
@@ -793,7 +858,8 @@ public sealed partial class GeneratorClient
                 var excerpt = CloneCSharpTrueArm(candidate.Branch);
                 refusal = CSharpClosedRegionRefusal(excerpt, method);
                 if (refusal is not null) { unresolved.Add(refusal + "@" + candidate.Offset); continue; }
-                guards.Add(candidate); rendered.Add(RenderOwnedCSharp(excerpt));
+                guards.Add(candidate);
+                rendered.Add(RenderCSharpCore(excerpt, includeLocations: linkOffsets.Count > 0, sourceIsOwned: true));
                 if (excerpt.DescendantsAndSelf.OfType<TryCatchStatement>().Any()
                     && !unresolved.Any(value => value?.GetValue<string>() == "exception_regions_preserved_in_source; control_flow_and_exceptional_execution_not_evaluated"))
                     unresolved.Add("exception_regions_preserved_in_source; control_flow_and_exceptional_execution_not_evaluated");
@@ -820,7 +886,7 @@ public sealed partial class GeneratorClient
             // Never crop handlers or claim a control-flow/identity proof here.
             if (method.GetMethodBody()!.ExceptionHandlingClauses.Count > 0)
                 unresolved.Add("exception_regions_preserved_in_source; control_flow_and_exceptional_execution_not_evaluated");
-            rendered.Add(document.Original); coverage = "whole_method";
+            rendered.Add(document.GetOriginal(includeLocations: linkOffsets.Count > 0)); coverage = "whole_method";
         }
         string header = "";
         if (coverage == "conditional_ast_regions")
@@ -831,24 +897,7 @@ public sealed partial class GeneratorClient
         }
         string code = header + string.Join("\n", rendered.Select(row => row.Code));
         if (code.Length > NativeCSharpRecordLimit) throw new NotSupportedException("csharp_record_character_bound");
-        var locations = new List<CSharpLocation>(); int lineOffset = header.Count(character => character == '\n');
-        foreach (var row in rendered)
-        {
-            locations.AddRange(row.Locations.Select(location => location with { StartLine = location.StartLine + lineOffset, EndLine = location.EndLine + lineOffset }));
-            lineOffset += row.Code.Count(character => character == '\n') + 1;
-        }
-        var mapped = new JsonArray();
-        foreach (int offset in linkOffsets.Order())
-        {
-            var matches = locations.Where(location => location.Start <= offset && offset < location.End)
-                .OrderBy(location => location.End - location.Start).ThenBy(location => location.EndLine - location.StartLine).ToArray();
-            if (matches.Length == 0) mapped.Add(new JsonObject { ["ilOffset"] = offset, ["unresolved"] = "decompiler_source_location_unavailable" });
-            else
-            {
-                var closest = matches[0];
-                mapped.Add(new JsonObject { ["ilOffset"] = offset, ["startLine"] = closest.StartLine, ["endLine"] = closest.EndLine });
-            }
-        }
+        var mapped = MapCSharpLocations(rendered, linkOffsets.Order().ToArray(), cancellation, header.Count(character => character == '\n'));
         var record = MethodSourceIdentity(method);
         string codeSha256 = SourceAnalysisBuffers.HashUtf8(code, cancellation);
         record["id"] = "csharp:" + record["sourceModuleVersionId"]!.GetValue<string>() + ":" + method.MetadataToken + ":" + codeSha256;
@@ -914,19 +963,10 @@ public sealed partial class GeneratorClient
         if (removed.Count == 0) return;
         // Tree is a private, already-mutated copy. Preserve exact IL locations
         // without another full AST clone solely for token writer coordinates.
-        var rendered = RenderOwnedCSharp(tree);
+        var offsets = record["locations"]!.AsArray().Select(link => link!["ilOffset"]!.GetValue<int>()).ToArray();
+        var rendered = RenderCSharpCore(tree, includeLocations: offsets.Length > 0, sourceIsOwned: true);
         if (rendered.Code.Length >= record["code"]!.GetValue<string>().Length) return;
-        var mapped = new JsonArray();
-        foreach (var original in record["locations"]!.AsArray().OfType<JsonObject>())
-        {
-            int offset = original["ilOffset"]!.GetValue<int>();
-            var closest = rendered.Locations.Where(location => location.Start <= offset && offset < location.End)
-                .OrderBy(location => location.End - location.Start).ThenBy(location => location.EndLine - location.StartLine).FirstOrDefault();
-            // Exclusion takes precedence over coarse enclosing-node ranges.
-            if (excludedOffsets.Contains(offset)) mapped.Add(new JsonObject { ["ilOffset"] = offset, ["unresolved"] = "excluded_by_identity_proof" });
-            else if (closest is null) mapped.Add(new JsonObject { ["ilOffset"] = offset, ["unresolved"] = "decompiler_source_location_unavailable" });
-            else mapped.Add(new JsonObject { ["ilOffset"] = offset, ["startLine"] = closest.StartLine, ["endLine"] = closest.EndLine });
-        }
+        var mapped = MapCSharpLocations(new[] { rendered }, offsets, cancellation, excluded: excludedOffsets);
         string sha = SourceAnalysisBuffers.HashUtf8(rendered.Code, cancellation);
         record["identitySpecialized"] = new JsonObject
         {
@@ -958,7 +998,7 @@ public sealed partial class GeneratorClient
                     $"PARENT_CSHARP type={type} style={style} method={SourceMember(method)} phase={phase} ms={System.Diagnostics.Stopwatch.GetElapsedTime(phaseStart, next).TotalMilliseconds:F3} allocated={bytes - phaseBytes}"));
             phaseStart = next; phaseBytes = bytes;
         }
-        var rows = new CSharpAttachmentRows(CSharpPrograms(attack, Array.Empty<object>()).ToArray(), calls);
+        var rows = new CSharpAttachmentRows(CSharpPrograms(attack, Array.Empty<object>()), calls);
         foreach (var method in methods.OfType<MethodInfo>().Distinct())
         {
             var owned = rows.Find(method, out var key);
@@ -973,9 +1013,14 @@ public sealed partial class GeneratorClient
                 try
                 {
                     var linkOffsets = rows.Links(key);
-                    var input = CSharpProjectionInputForLinks(owned, linkOffsets, type, style, mechanicsBoundReceivers.Contains(method));
+                    // All call sites sharing this record must refer to the captured
+                    // actor. A Projectile parameter by itself does not establish that.
+                    bool bound = mechanicsBoundReceivers.Contains(method);
+                    var input = CSharpProjectionInputForLinks(owned, linkOffsets, type, style, bound);
                     if (TryReadNativeSourceProjection("projectile_method", method, input, timeout.Token, out var cached)
-                        && CompleteCSharpProjection(cached, method))
+                        && CompleteCSharpProjection(cached, method)
+                        && (bound || cached["strict"]?["identitySpecialized"] is null
+                            && cached["mechanics"]?["identityPruning"]?["allowed"]?.GetValue<bool>() != true))
                     {
                         if (cached["strict"] is JsonObject strict)
                         {
@@ -1003,7 +1048,7 @@ public sealed partial class GeneratorClient
                         var record = BuildNativeCSharpRecordForLinks(document, owned, linkOffsets, type, style, timeout.Token);
                         Mark(method, "strict_record");
                         // A refused optional proof must not erase the full source.
-                        try { AttachIdentitySpecializedCSharp(record, document, type, style, timeout.Token); }
+                        try { if (bound) AttachIdentitySpecializedCSharp(record, document, type, style, timeout.Token); }
                         catch (NotSupportedException) { }
                         Mark(method, "identity_specialization");
                         records.Add(record); strictRecord = record;
@@ -1013,11 +1058,11 @@ public sealed partial class GeneratorClient
                     try
                     {
                         JsonObject mechanicsRecord;
-                        try { mechanicsRecord = BuildMechanicsSourceRecord(document, type, style, timeout.Token, mechanicsBoundReceivers.Contains(method)); }
+                        try { mechanicsRecord = BuildMechanicsSourceRecord(document, type, style, timeout.Token, bound); }
                         catch (NotSupportedException error) when (error.Message == "mechanics_source_character_bound; strict_source_retained"
                             && strictRecord?["coverage"]?.GetValue<string>() == "conditional_ast_regions")
                         {
-                            mechanicsRecord = BuildMechanicsSourceView(document, type, style, timeout.Token, mechanicsBoundReceivers.Contains(method), strictRecord);
+                            mechanicsRecord = BuildMechanicsSourceView(document, type, style, timeout.Token, bound, strictRecord);
                         }
                         mechanicsRecord["graphPaths"] = CSharpGraphPaths(owned);
                         mechanics.Add(mechanicsRecord); readableRecord = mechanicsRecord;

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -452,15 +453,85 @@ internal static partial class EngineRuntimeChecks
         var program = new JsonObject { ["method"] = record["method"]!.DeepClone(),
             ["sourceModuleVersionId"] = record["sourceModuleVersionId"]!.DeepClone(),
             ["sourceMethodSha256"] = record["sourceMethodSha256"]!.DeepClone(), ["coverage"] = "fixture_source_only" };
+        var first = program.DeepClone().AsObject();
+        first["identitySelected"] = program.DeepClone();
+        var second = program.DeepClone().AsObject();
+        second["predicateSources"] = new JsonArray(program.DeepClone());
         var roles = new JsonObject { ["draw"] = new JsonObject { ["programs"] = new JsonArray(program) },
-            ["motion"] = new JsonObject { ["programs"] = new JsonArray(program.DeepClone()) } };
+            ["motion"] = new JsonObject { ["programs"] = new JsonArray(first, null, 2, second, program.DeepClone()) },
+            ["sourceMethods"] = new JsonArray(program.DeepClone()), ["interactionSources"] = program.DeepClone() };
         string drawBefore = roles["draw"]!.ToJsonString();
         var selected = (System.Collections.IEnumerable)CSharpOwner.GetMethod("CSharpPrograms", CSharpFlags)!
             .Invoke(null, new object[] { roles, Array.Empty<object>() })!;
         var paths = selected.Cast<object>().Select(value => (object[])CSharpFixtureMember(value, "Path")).ToArray();
-        Equal(1, paths.Length, "source ownership selects gameplay while an actual draw graph is present");
-        Equal("motion", (string)paths[0][0], "draw is outside the source provider role");
+        Equal(3, paths.Length, "only gameplay owners and independent predicate sources are selected");
+        Equal(true, paths[0].SequenceEqual(new object[] { "motion", "programs", 0 }), "the outer program owns its selected slice");
+        Equal(true, paths[1].SequenceEqual(new object[] { "motion", "programs", 3, "predicateSources", 0 }), "nested callee keeps the actual array index");
+        Equal(true, paths[2].SequenceEqual(new object[] { "motion", "programs", 4 }), "a sibling cannot inherit or change another source path");
         Equal(drawBefore, roles["draw"]!.ToJsonString(), "draw graph remains exact for motif and layer extraction");
+    }
+
+    private static void NativeCSharpSourceMapsOverlappingLocations()
+    {
+        object Region(params (int Start, int End, int First, int Last)[] ranges)
+        {
+            var locations = Array.CreateInstance(CSharpOwner.GetNestedType("CSharpLocation", CSharpFlags)!, ranges.Length);
+            for (int i = 0; i < ranges.Length; i++)
+            {
+                var span = ranges[i];
+                locations.SetValue(SourcePerformanceCreate("CSharpLocation", span.Start, span.End, span.First, span.Last), i);
+            }
+            return SourcePerformanceCreate("CSharpRendered", "a\nb\nc\nd", locations);
+        }
+        var rows = Array.CreateInstance(CSharpOwner.GetNestedType("CSharpRendered", CSharpFlags)!, 2);
+        rows.SetValue(Region((0, 9, 1, 4), (1, 8, 1, 3), (3, 7, 2, 3)), 0);
+        rows.SetValue(Region((3, 7, 1, 1), (3, 7, 3, 3), (6, 10, 4, 4)), 1);
+        int[] offsets = { 0, 1, 3, 4, 6, 7, 9, 10 };
+        var mapped = (JsonArray)CSharpOwner.GetMethod("MapCSharpLocations", CSharpFlags)!.Invoke(null,
+            new object[] { rows, offsets, CancellationToken.None, 2, new HashSet<int> { 4 } })!;
+        Equal(true, mapped.Select(row => row!["ilOffset"]!.GetValue<int>()).SequenceEqual(offsets), "each requested IL offset appears once in order");
+        var lines = mapped.Select(row => row!["unresolved"]?.GetValue<string>() ?? $"{row["startLine"]}:{row["endLine"]}").ToArray();
+        Equal(true, lines.SequenceEqual(new[] { "3:6", "3:5", "7:7", "excluded_by_identity_proof", "7:7", "10:10", "10:10",
+            "decompiler_source_location_unavailable" }), "narrowest span wins, ties retain first source, half-open ends and exclusions stay exact across excerpts");
+    }
+
+    private static void NativeCSharpSpecializationRequiresBoundReceiver()
+    {
+        var method = typeof(Projectile).GetMethod("AI_075", CSharpFlags)!;
+        JsonObject Attach(bool bound)
+        {
+            var row = PackSafetyCertificate(method);
+            row["observations"] = new JsonArray();
+            var attack = new JsonObject { ["motion"] = new JsonArray(row) };
+            var receivers = new HashSet<MethodBase>();
+            if (bound) receivers.Add(method);
+            CSharpOwner.GetMethod("AttachNativeCSharpSource", CSharpFlags)!.Invoke(null,
+                new object[] { attack, new MethodBase[] { method }, new JsonArray(), (int)ProjectileID.LastPrism, 75, receivers });
+            return attack["nativeCSharpSource"]!["records"]!.AsArray().Single()!.AsObject();
+        }
+
+        var bound = Attach(true);
+        Equal(true, bound["identitySpecialized"]?["proof"]?["removedGuards"] is JsonArray { Count: > 0 },
+            "the captured Last Prism receiver can exclude sibling branches");
+        var unbound = Attach(false);
+        Equal(bound["code"]!.GetValue<string>(), unbound["code"]!.GetValue<string>(), "unbound helpers retain the entire verified method");
+        Equal(false, unbound.ContainsKey("identitySpecialized"), "a helper called on another projectile cannot inherit the parent identity");
+
+        // A correctly keyed pack is still not entitled to specialize the wrong receiver.
+        lock (CSharpOwner.GetField("nativeCSharpGate", CSharpFlags)!.GetValue(null)!)
+        {
+            var module = CSharpOwner.GetField("nativeCSharpModule", CSharpFlags)!.GetValue(null)!;
+            var programs = PackSafetyPrograms(method, new object[] { "motion", 0 });
+            string key = PackSafetyKey(method, PackSafetyInput(method, programs, new JsonArray(), ProjectileID.LastPrism, 75, bound: false));
+            bound["graphPaths"] = null;
+            var payload = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new JsonObject {
+                ["strict"] = bound.DeepClone(), ["strictRefusal"] = null, ["mechanics"] = null, ["mechanicsRefusal"] = "fixture" });
+            var manifest = PackSafetyManifest(module, key, payload);
+            using var reader = (IDisposable)PackSafetyCreate("NativeSourcePackReader", PackSafetyArchive(manifest, key, payload), module, CancellationToken.None);
+            using var scope = new PackSafetyScope(module, reader);
+            Equal(true, PackSafetyRead(reader, key, CancellationToken.None, out _), "the projection is a real pack hit");
+            Equal(unbound.ToJsonString(), Attach(false).ToJsonString(), "cached projection cannot override receiver binding");
+        }
     }
 
     private static void NativeCSharpLastPrismRetainsReadableHelperAndInlineEffects()

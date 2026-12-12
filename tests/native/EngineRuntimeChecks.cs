@@ -143,6 +143,8 @@ internal static partial class EngineRuntimeChecks
             ("native CSharp source actual exception helpers retain source and unknowns", NativeCSharpExceptionHelpersReachActualCapture),
             ("native CSharp source compound regions preserve full condition", NativeCSharpCompoundRegionsRetainFullGuardWithoutPruning),
             ("native CSharp source closed regions and all windows", NativeCSharpRegionsKeepAllWindowsAndRefuseNonlocalDependencies),
+            ("native CSharp source requires a bound receiver before identity specialization", NativeCSharpSpecializationRequiresBoundReceiver),
+            ("native CSharp source maps overlapping IL spans across excerpts", NativeCSharpSourceMapsOverlappingLocations),
             ("native CSharp source actual Last Prism helper inline and links", NativeCSharpLastPrismRetainsReadableHelperAndInlineEffects),
             ("source performance documents rendering", SourcePerformanceDocumentsRendering),
             ("source performance documents LRU and lifetime", SourcePerformanceDocumentsLruAndLifetime),
