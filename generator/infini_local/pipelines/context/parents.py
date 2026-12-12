@@ -10,7 +10,7 @@ from infini_local.core.item_identity_tools import (
     item_field,
 )
 from infini_local.pipelines.context.author_mechanics_policy import (
-    _bound_candidates, select_author_mechanics, selected_diagnostics, strict_source_diagnostics,
+    _bound_candidates, select_author_mechanics, selected_diagnostics, strict_source_diagnostics_from_view,
 )
 from infini_local.pipelines.context.attack_behavior import project_attack_behavior
 from infini_local.pipelines.context.attack_tables import pack_attack_tables, unpack_attack_tables
@@ -333,7 +333,8 @@ def _generated_placement_fields(item: dict[str, Any]) -> dict[str, Any]:
 
 def _compact_attack_source(reference: dict[str, Any], references: Any, *,
                            prefer_readable_source: bool, has_mechanics: bool,
-                           memo: dict[str, Any] | None, preferred_source_records: list[str] | None = None) -> tuple[Any, Any, Any]:
+                           memo: dict[str, Any] | None, preferred_source_records: list[str] | None = None,
+                           verified_records: dict[str, dict[str, Any]] | None = None) -> tuple[Any, Any, Any]:
     """Request-local reuse of pure source projection, never projectile envelopes.
 
     Keep JSON member order and scalar types in the key. Unsupported Python
@@ -344,12 +345,25 @@ def _compact_attack_source(reference: dict[str, Any], references: Any, *,
     readable = references is None or known_projectile_references(references)
     calls = references["sourceCalls"] if readable and isinstance(references, dict) else None
 
+    # Use the same typed boundary before each memo lookup. A fast scalar
+    # check avoids per-member generators for the ordinary captured JSON case.
+    scalar_types = {str, bool, int, float, type(None)}
+
     def json_value(value: Any) -> bool:
-        if type(value) is dict:
-            return all(type(k) is str and json_value(v) for k, v in value.items())
-        if type(value) is list:
-            return all(json_value(v) for v in value)
-        return value is None or type(value) in (str, bool, int, float)
+        kind = type(value)
+        if kind in scalar_types:
+            return True
+        if kind is dict:
+            for name, child in value.items():
+                if type(name) is not str or (type(child) not in scalar_types and not json_value(child)):
+                    return False
+            return True
+        if kind is list:
+            for child in value:
+                if type(child) not in scalar_types and not json_value(child):
+                    return False
+            return True
+        return False
 
     key = None
     inputs = [reference, readable, calls, prefer_readable_source, has_mechanics, preferred_source_records]
@@ -371,7 +385,8 @@ def _compact_attack_source(reference: dict[str, Any], references: Any, *,
     prepared: list[dict[str, Any]] = []
     if "nativeCSharpSource" in reference and readable:
         reference, linked_calls = native_csharp_source_for_llm(
-            reference, calls, preferred_source_records=preferred_source_records or None, prepared=prepared)
+            reference, calls, preferred_source_records=preferred_source_records or None, prepared=prepared,
+            verified_records=verified_records)
         if (not prefer_readable_source and "nativeCSharpSourceReading" in reference
                 and "nativeCSharpSourceReading" not in original):
             reference = copy.deepcopy(original)
@@ -419,14 +434,15 @@ def compact_projectile_profile(proj: dict[str, Any], *, include_references: bool
         # still validates all windows before admitting a preferred region.
         attack, linked_calls, selected = _compact_attack_source(
             reference, proj.get("referencedProjectiles"), prefer_readable_source=prefer_readable_source,
-            has_mechanics=has_mechanics, memo=attack_source_memo,
+            has_mechanics=has_mechanics, memo=attack_source_memo, verified_records=verified if has_mechanics else None,
             preferred_source_records=[r["id"] for r, _, _ in bound if r["coverage"] == "conditional_ast_regions"])
         out["attackReference"] = attack
         if verified:
-            selection = select_author_mechanics(reference, attack, verified, bound)
+            projected = unpack_attack_tables(attack)
+            selection = select_author_mechanics(reference, projected, verified, bound)
             if selection["aliases"]:
                 mechanics["authorSelection"] = {"aliases": selection["aliases"]}
-                selected = selected_diagnostics(selected, selection["paths"])
+                selected = selected_diagnostics(selected, selection["paths"], owned=True)
                 # Existing source maps name strict source lines, not the new readable body.
                 for call in linked_calls or []:
                     location = call.get("sourceLocation")
@@ -434,7 +450,8 @@ def compact_projectile_profile(proj: dict[str, Any], *, include_references: bool
                         location["scope"] = "raw_capture_strict_source_lines; not_lines_of_readable_author_source"
             if selection["supplements"]:
                 mechanics["verifiedSourceRecords"] = selection["supplements"]
-            selected = strict_source_diagnostics(selected, reference, attack, selection["certificates"])
+            selected = strict_source_diagnostics_from_view(
+                selected, reference, projected, verified, selection["certificates"], owned=True)
         if selected:
             out["strictIdentitySelections"] = selected
     # The native producer owns verification and scope. Never infer a trajectory

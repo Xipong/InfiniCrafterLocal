@@ -608,7 +608,8 @@ def parent_context_for_stage(parents: dict[str, Any] | list[dict[str, Any]], *, 
             if not isinstance(attack, dict):
                 continue
             try:
-                source = unpack_attack_tables(attack)
+                # This profile already belongs to the stage's detached packet.
+                source = unpack_attack_tables(attack, owned=True)
             except (TypeError, ValueError):
                 # An unfamiliar reference is evidence, not permission to drop it.
                 continue
@@ -641,9 +642,9 @@ def parent_context_for_stage(parents: dict[str, Any] | list[dict[str, Any]], *, 
                     source = prune_native_csharp_records(source)
             if stage == "author":
                 if known_attack_context_schema(source):
-                    profile["attackReference"] = pack_attack_tables(ordered_attack_context(source))
+                    profile["attackReference"] = pack_attack_tables(ordered_attack_context(source), owned=True)
                 elif appearance is not None:
-                    profile["attackReference"] = pack_attack_tables(source)
+                    profile["attackReference"] = pack_attack_tables(source, owned=True)
         if "spriteReference" in raw:
             brief["appearance"]["spriteReference"] = copy.deepcopy(raw["spriteReference"])
         if stage == "author":

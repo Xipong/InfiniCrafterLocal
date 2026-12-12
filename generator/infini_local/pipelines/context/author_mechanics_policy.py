@@ -117,14 +117,12 @@ def _bound_candidates(reference: dict, mechanics: Any, profile: dict, *, verifie
     return bound
 
 
-def select_author_mechanics(reference: dict, attack: dict, verified: dict, candidates: list) -> dict:
+def select_author_mechanics(reference: dict, projected: dict, verified: dict, candidates: list) -> dict:
     """Bind the producer's verified records to one concrete Author projection.
 
     Use the same records for readable-method aliases and strict supplements.
     Equal source text alone cannot bind a method or choose a specialization.
     """
-    from .attack_tables import unpack_attack_tables
-    projected = unpack_attack_tables(attack)
     source = projected.get('nativeCSharpSource', {})
     emitted = source.get('records', []) if isinstance(source, dict) else []
     by_id = {}
@@ -157,10 +155,10 @@ def select_author_mechanics(reference: dict, attack: dict, verified: dict, candi
     return {"aliases": aliases, "paths": paths, "certificates": certificates, "supplements": supplements}
 
 
-def selected_diagnostics(rows: Any, paths: list) -> Any:
+def selected_diagnostics(rows: Any, paths: list, *, owned: bool = False) -> Any:
     """Keep every refusal/scope; move only the matched redundant program body."""
     if not isinstance(rows,list):return rows
-    result=copy.deepcopy(rows)
+    result = rows if owned else copy.deepcopy(rows)
     for row in result:
         if isinstance(row,dict) and row.get('path') in paths and 'selectedProgram'in row:
             program=row.pop('selectedProgram')
@@ -179,14 +177,21 @@ def strict_source_diagnostics(rows: Any, reference: dict, attack: dict,
     a same-named method, or a source superseded by the approximate policy.
     """
     from .attack_tables import unpack_attack_tables
+    if not isinstance(rows, list) or not rows:
+        return rows
+    return strict_source_diagnostics_from_view(
+        rows, reference, unpack_attack_tables(attack), _records(reference) or {}, removed_definitions)
+
+
+def strict_source_diagnostics_from_view(rows: Any, reference: dict, projected: dict, records: dict,
+                                        removed_definitions: list, *, owned: bool = False) -> Any:
+    """Reuse the already verified source index and detached view for this profile."""
     from .csharp_source_view import _known_graph
     if not isinstance(rows, list) or not rows:
         return rows
-    records = _records(reference) or {}
-    projected = unpack_attack_tables(attack)
     envelope = projected.get('nativeCSharpSource', {})
     emitted = envelope.get('records', []) if isinstance(envelope, dict) else []
-    result = copy.deepcopy(rows)
+    result = rows if owned else copy.deepcopy(rows)
     for i, row in enumerate(result):
         if not isinstance(row, dict) or not isinstance(row.get('path'), list):
             continue

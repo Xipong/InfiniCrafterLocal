@@ -39,6 +39,10 @@ def test_roots_and_transitive_cyclic_closure_remain_literal_and_ordered():
     assert result["unresolved"] == original["unresolved"]
     assert scope["omittedObservations"] == 2 and scope["omittedPredicates"] == 1
     assert "may affect" in scope["scope"] and original == before
+    result["observations"][0]["requiredPredicates"].clear()
+    result["dependencies"]["d1"]["expression"] = "changed"
+    result["identitySelection"]["fullMethodCapture"].clear()
+    assert original == before
 
 
 def test_missing_dependency_or_predicate_keeps_all_roots_with_explicit_unknown():

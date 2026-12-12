@@ -3,5 +3,5 @@ namespace InfiniCrafterLocal.Common.Services;
 
 internal static class NativeSourcePackBuild
 {
-    internal const string ProjectionSha256 = "bd4bdae75d7217c183e1c2d0881e749473426cda55755cf3d2dd5c24f67e7eca";
+    internal const string ProjectionSha256 = "7cfde6b237a19c4a96c8e807fbc685bf5e7fd84024407d5ccaa3e6c7041f12cc";
 }

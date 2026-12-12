@@ -52,9 +52,14 @@ def _call_bindings(calls: list[dict[str, Any]] | None, records: dict[str, dict[s
 
 def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[dict[str, Any]] | None = None, *,
                                 preferred_source_records: list[str] | None = None,
-                                prepared: list[dict[str, Any]] | None = None
+                                prepared: list[dict[str, Any]] | None = None,
+                                verified_records: dict[str, dict[str, Any]] | None = None
                                 ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
-    """Prefer only explicit matching source records; all refusals preserve input facts."""
+    """Prefer only explicit matching source records; all refusals preserve input facts.
+
+    verified_records is an optional result of _records(reference) from this
+    request. Path binding and selected-receiver proofs still run here.
+    """
     # The independent source readers detach their own inputs. Give them only
     # their payload and envelope, not every unrelated graph twice. Keep unknown
     # envelope keys visible so a future version still fails closed.
@@ -69,7 +74,7 @@ def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[d
     def refused():
         return copy.deepcopy(reference), copy.deepcopy(source_calls)
 
-    records = _records(reference)
+    records = _records(reference) if verified_records is None else verified_records
     if (not records or not set(reference) <= _REFERENCE_FIELDS
             or reference.get("source") != "read_only_native_attack_source"
             or type(reference.get("version")) is not int or reference["version"] != 1

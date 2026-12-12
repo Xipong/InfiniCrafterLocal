@@ -202,7 +202,7 @@ def _decode(value: Any, certificates: list, modules: list) -> Any:
     return result
 
 
-def unpack_attack_tables(reference: dict) -> dict:
+def unpack_attack_tables(reference: dict, *, owned: bool = False) -> dict:
     """Decode independently; malformed known encodings raise ``ValueError``.
 
     Unknown encodings and raw sources/refusals are detached passthroughs. A known
@@ -210,7 +210,7 @@ def unpack_attack_tables(reference: dict) -> dict:
     or boolean pool indices. Certificates may reference modules, not certificates.
     """
     if "source" in reference or reference.get("encoding") != _ENCODING:
-        return deepcopy(reference)
+        return reference if owned else deepcopy(reference)
     # _decode rebuilds every container; copying the encoded tree first would
     # duplicate that work. Unknown leaf values are detached by _decode as well.
     original = reference

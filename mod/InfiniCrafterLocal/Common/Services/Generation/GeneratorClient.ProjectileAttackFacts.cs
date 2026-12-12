@@ -200,6 +200,7 @@ public sealed partial class GeneratorClient
         var certified = new HashSet<MethodBase>();
         var mechanicsBoundReceivers = new HashSet<MethodBase>();
         var mechanicsUnboundReceivers = new HashSet<MethodBase>();
+        bool capturedInlineMotion = false;
         void Certify(MethodBase method)
         {
             if (certified.Add(method)) certificates.Add(MethodSourceIdentity(method));
@@ -309,6 +310,8 @@ public sealed partial class GeneratorClient
                 foreach (var call in (rawReferences ?? observation.ReferencedMethods.ToArray()).Concat(selectedObservation?.ReferencedMethods ?? new HashSet<MethodBase>())
                     .Where(m => m.Module == typeof(Projectile).Module && m.GetMethodBody() is not null)) Certify(call);
                 ObservePhase("source_and_spawn_refs");
+                if (role == "dispatch" && specialized is not null)
+                    capturedInlineMotion = selectedObservation!.HasInlineMotionWrite;
                 return program;
             }
             catch (Exception error) when (error is not OutOfMemoryException)
@@ -381,7 +384,11 @@ public sealed partial class GeneratorClient
                             if (program["coverage"]?.GetValue<string>() == "unknown")
                                 gaps.Add("motion_source:" + program["method"]?.GetValue<string>() + ":" + program["unresolved"]?.GetValue<string>());
                     }
-                    else gaps.Add("motion_helper_outside_supported_source_shape");
+                    // VanillaAI can implement movement directly. Only a
+                    // captured actor write in the selected window counts:
+                    // sibling arms, a bare return and refused windows do not.
+                    else if (windowRefused || !capturedInlineMotion)
+                        gaps.Add("motion_helper_outside_supported_source_shape");
                 }
             }
             catch (Exception error) when (error is not OutOfMemoryException) { gaps.Add(root + ":" + (error is NotSupportedException ? error.Message : error.GetType().Name)); }
@@ -573,6 +580,12 @@ public sealed partial class GeneratorClient
                 return value.Inputs.Count > 0 && (ContainsClock(value.Inputs[0], new HashSet<string>()) || ContainsMotionVector(value.Inputs[0], new()));
             return false;
         }
+        internal bool HasInlineMotionWrite => roots.Any(value =>
+            value.Op == "stfld" && value.Operand is FieldInfo field && value.Inputs.Count > 0
+            && (field.DeclaringType == typeof(Entity) && field.Name is "position" or "velocity"
+                    && CapturedMotionActor(value.Inputs[0], new())
+                || field.DeclaringType == typeof(Microsoft.Xna.Framework.Vector2) && field.Name is "X" or "Y"
+                    && ContainsMotionVector(value.Inputs[0], new())));
         private bool CapturedMotionActor(string id, HashSet<string> seen)
         {
             if (seen.Count >= 128 || !seen.Add(id) || !body.Values.TryGetValue(id, out var value)) return false;
