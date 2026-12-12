@@ -9,7 +9,9 @@ from infini_local.core.item_identity_tools import (
     generated_data_of,
     item_field,
 )
-from infini_local.pipelines.context.author_mechanics_policy import select_author_mechanics, selected_diagnostics, strict_source_diagnostics, _definition, preferred_guarded_records
+from infini_local.pipelines.context.author_mechanics_policy import (
+    _bound_candidates, select_author_mechanics, selected_diagnostics, strict_source_diagnostics,
+)
 from infini_local.pipelines.context.attack_behavior import project_attack_behavior
 from infini_local.pipelines.context.attack_tables import pack_attack_tables, unpack_attack_tables
 from infini_local.pipelines.context.native_references import known_projectile_references
@@ -17,9 +19,7 @@ from infini_local.pipelines.context.native_csharp_source import native_csharp_so
 from infini_local.pipelines.context.mechanics_selection import (
     _gameplay_identity_program, _identity_unresolved, select_gameplay_roots,
 )
-from infini_local.pipelines.context.csharp_source_view import (
-    _model_source_record, _records as _verified_csharp_records, _specialized_record,
-)
+from infini_local.pipelines.context.csharp_source_view import _records as _verified_csharp_records
 from infini_local.pipelines.pipeline_runtime_constants import (
     LLM_AMMO_ITEM_KEYS,
     LLM_INCLUDE_AISTYLE_RAW,
@@ -363,34 +363,6 @@ def _compact_attack_source(reference: dict[str, Any], references: Any, *,
     return result
 
 
-def _verified_mechanics_supplements(reference: dict[str, Any], projected: dict[str, Any]) -> list[dict[str, Any]]:
-    """Do not reintroduce diagnostics or a source variant the owner replaced.
-
-    This is the existing declared source projection, not another selector. A
-    full original is replaced only by the exact certified specialization already
-    chosen by the canonical source owner. Other bodies and coverage stay distinct.
-    """
-    verified = _verified_csharp_records(reference)
-    if not verified:
-        return []
-    source = unpack_attack_tables(projected).get("nativeCSharpSource", {})
-    emitted = [{key: value for key, value in record.items() if key != "id"}
-               for record in source.get("records", [])] if isinstance(source, dict) else []
-    result = []
-    for record in verified.values():
-        specialized = _specialized_record(reference, record)
-        selected = (specialized if specialized is not None and _model_source_record(specialized) in emitted
-                    else record)
-        selected = copy.deepcopy(selected)
-        if specialized is not None:
-            # This validated proof is a producer receipt, not an unfamiliar
-            # gameplay field. Its body/limits are represented by the selected
-            # record; the full proof and original source remain in the capture.
-            selected.pop("identitySpecialized", None)
-        result.append(selected)
-    return result
-
-
 def compact_projectile_profile(proj: dict[str, Any], *, include_references: bool = True,
                                prefer_readable_source: bool = True,
                                attack_source_memo: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -403,24 +375,29 @@ def compact_projectile_profile(proj: dict[str, Any], *, include_references: bool
     # Behavior is model context; certificates/instruction offsets remain in the
     # authoritative raw dump. No connected mechanic or branch is truncated.
     linked_calls = None
+    mechanics = out.get("mechanicsSource")
+    has_mechanics = (isinstance(mechanics, dict) and mechanics.get("source") == "native_mechanics_source"
+                     and type(mechanics.get("version")) is int and mechanics["version"] == 1)
+    if has_mechanics:
+        # These receipts belong to this projection only. An absent attack
+        # capture must not let an old supplement authorize its own delivery.
+        mechanics.pop("verifiedSourceRecords", None)
+        mechanics.pop("authorSelection", None)
     if isinstance(proj.get("attackReference"), dict):
         reference = proj["attackReference"]
-        mechanics = out.get("mechanicsSource")
-        if (isinstance(mechanics, dict) and mechanics.get("source") == "native_mechanics_source"
-                and type(mechanics.get("version")) is int and mechanics["version"] == 1):
-            # A partial approximate view must not lose a certified dispatcher
-            # region just because the strict source view prefers its IL graph.
-            mechanics.pop("verifiedSourceRecords", None)
-            mechanics.pop("authorSelection", None)
+        verified, bound = {}, []
+        if has_mechanics:
+            verified = _verified_csharp_records(reference) or {}
+            bound = _bound_candidates(reference, mechanics, proj, verified=verified)
+        # Reuse this exact binding after projection. The canonical source owner
+        # still validates all windows before admitting a preferred region.
         attack, linked_calls, selected = _compact_attack_source(
             reference, proj.get("referencedProjectiles"), prefer_readable_source=prefer_readable_source,
-            has_mechanics=isinstance(mechanics, dict) and mechanics.get("source") == "native_mechanics_source"
-                and type(mechanics.get("version")) is int and mechanics["version"] == 1,
-            memo=attack_source_memo, preferred_source_records=preferred_guarded_records(reference, mechanics, proj))
+            has_mechanics=has_mechanics, memo=attack_source_memo,
+            preferred_source_records=[r["id"] for r, _, _ in bound if r["coverage"] == "conditional_ast_regions"])
         out["attackReference"] = attack
-        if (isinstance(mechanics, dict) and mechanics.get("source") == "native_mechanics_source"
-                and type(mechanics.get("version")) is int and mechanics["version"] == 1):
-            selection = select_author_mechanics(reference, mechanics, attack, proj)
+        if verified:
+            selection = select_author_mechanics(reference, attack, verified, bound)
             if selection["aliases"]:
                 mechanics["authorSelection"] = {"aliases": selection["aliases"]}
                 selected = selected_diagnostics(selected, selection["paths"])
@@ -429,10 +406,8 @@ def compact_projectile_profile(proj: dict[str, Any], *, include_references: bool
                     location = call.get("sourceLocation")
                     if isinstance(location, dict) and location.get("sourceRecord") in selection["aliases"]:
                         location["scope"] = "raw_capture_strict_source_lines; not_lines_of_readable_author_source"
-            verified = [record for record in _verified_mechanics_supplements(reference, attack)
-                        if _definition(record) not in selection["certificates"]]
-            if verified:
-                mechanics["verifiedSourceRecords"] = verified
+            if selection["supplements"]:
+                mechanics["verifiedSourceRecords"] = selection["supplements"]
             selected = strict_source_diagnostics(selected, reference, attack, selection["certificates"])
         if selected:
             out["strictIdentitySelections"] = selected
@@ -449,6 +424,13 @@ def compact_projectile_profile(proj: dict[str, Any], *, include_references: bool
     if include_references and isinstance(proj.get("referencedProjectiles"), dict):
         references = copy.deepcopy(proj["referencedProjectiles"])
         if linked_calls is not None:
+            # Compact source locations omit diagnostic tokens. Keep each raw
+            # call's own MethodDef until child selection; never reconstruct it
+            # from a same-name method or carry it into the final model view.
+            if has_mechanics:
+                for original, linked in zip(references["sourceCalls"], linked_calls, strict=True):
+                    if isinstance(original, dict) and "metadataToken" in original:
+                        linked["metadataToken"] = original["metadataToken"]
             references["sourceCalls"] = linked_calls
         # Producer-owned bounded graph facts; no catalog lookup, ID inference or new
         # gameplay choice. Unknown/future envelopes stay literal.
@@ -462,7 +444,14 @@ def compact_projectile_profile(proj: dict[str, Any], *, include_references: bool
                     reference["profile"] = compact_projectile_profile(reference["profile"], include_references=True,
                         prefer_readable_source=prefer_readable_source, attack_source_memo=attack_source_memo)
         out["referencedProjectiles"] = references
-    if LLM_INCLUDE_AISTYLE_RAW and _compact_keep(proj.get("aiStyle")):
+    # Do not let hiding redundant aiStyle turn a conflicting capture into a
+    # valid identity for pruning. Preserve just that conflict as literal evidence.
+    identity = mechanics.get("identity") if has_mechanics else None
+    if (isinstance(identity, dict) and "aiStyle" in proj
+            and (type(proj["aiStyle"]) is not int or type(identity.get("aiStyle")) is not int
+                 or identity["aiStyle"] != proj["aiStyle"])):
+        out["aiStyle"] = copy.deepcopy(proj["aiStyle"])
+    elif LLM_INCLUDE_AISTYLE_RAW and _compact_keep(proj.get("aiStyle")):
         out["aiStyle"] = _compact_raw_value(proj.get("aiStyle"))
     return out
 
