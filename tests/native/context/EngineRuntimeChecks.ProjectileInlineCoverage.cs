@@ -107,5 +107,14 @@ internal static partial class EngineRuntimeChecks
         Equal(false, MissingMotion(pulse2), "captured vector component write proves inline motion source");
         Equal(true, MissingMotion(GeneratorClient.CaptureProjectileAttackReference(new Projectile { type = ProjectileID.Flairon, aiStyle = 69 })),
             "a disconnected dispatch cannot discharge a motion refusal");
+
+        var star = GeneratorClient.CaptureProjectileAttackReference(new Projectile { type = ProjectileID.Starfury, aiStyle = 5 });
+        Equal(true, MissingMotion(star), "using velocity to increment localAI is not a motion write");
+        var shower = GeneratorClient.CaptureProjectileAttackReference(new Projectile { type = ProjectileID.GoldenShowerFriendly, aiStyle = 12 });
+        var stores = shower["motionDispatch"]!["identitySelected"]!["observations"]!.AsArray();
+        Equal(true, stores.Any(row => row!["kind"]!.GetValue<string>() == "state_write"
+            && row["expression"]?.GetValue<string>().StartsWith("stind.r4(", StringComparison.Ordinal) == true
+            && row["requiredPredicates"]!.AsArray().Count > 0), "indirect velocity increment retains its guard");
+        Equal(false, MissingMotion(shower), "conditional write through the actor's velocity address proves inline motion source");
     }
 }

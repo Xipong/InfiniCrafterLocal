@@ -415,16 +415,23 @@ _MOTION_PATH = re.compile(r"(.+\.attackReference\.motion\.programs)\[(0|[1-9][0-
 _MOTION_GAP = re.compile(r"effect_source_site@(0|[1-9][0-9]{0,9}):effect_source_site_count_bound")
 
 
-def _block_values(values: Any) -> dict[str, Any] | None:
+def _block_values(values: Any, *, immediates: bool = False) -> dict[str, Any] | None:
     if not isinstance(values, dict) or len(values) < 4:
         return None
+    def known_input(value: Any) -> bool:
+        return isinstance(value, str) or immediates and (type(value) is int or
+            isinstance(value, list) and len(value) == 2 and value[0] in ("ldc.r4", "ldc.r8")
+            and type(value[1]) in (int, float) or
+            isinstance(value, list) and len(value) == 3 and value[0] == "ldarg"
+            and type(value[1]) is int and isinstance(value[2], str))
+
     blocks: list[list[Any]] = []
     for identity, row in values.items():
         if not isinstance(identity, str) or not isinstance(row, list) or len(row) != 4:
             return None
         opcode, operand, inputs, block = row
         if (type(block) is not int or block < 0 or not isinstance(opcode, str)
-                or not isinstance(inputs, list) or not all(isinstance(v, str) for v in inputs)):
+                or not isinstance(inputs, list) or not all(known_input(v) for v in inputs)):
             return None
         if not blocks or blocks[-1][0] != block:
             blocks.append([block])
@@ -517,7 +524,7 @@ def _compact_native_runs(context: dict[str, Any]) -> dict[str, Any]:
             for i, node in enumerate(nodes):
                 values = read(node, "values")
                 plan("byILBlock", (*root, "item", "parentSourceGraph", "nodes", i, "values"),
-                     values, _block_values(values))
+                     values, _block_values(values, immediates="operandReading" in graph))
         mechanics = raw.get("mechanics")
         dispatch = read(mechanics, "itemRules", "nativeItemDispatchReference")
         roots = read(dispatch, "roots")

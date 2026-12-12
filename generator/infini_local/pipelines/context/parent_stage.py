@@ -676,6 +676,13 @@ def parent_context_for_stage(parents: dict[str, Any] | list[dict[str, Any]], *, 
     if stage == "author":
         from .whole_method_author import omit_graph_build_receipts
         omit_graph_build_receipts(result)
+        from .graph_immediates import inline_graph_immediates
+        for row in result.values():
+            raw = row.get("packet", {}).get("raw", {})
+            item = raw.get("item")
+            if "generatedParent" not in raw and isinstance(item, dict):
+                inline_graph_immediates(item.get("parentSourceGraph"))
+
     # Author already has the shared-fact transport contract. Presentation stages
     # keep their existing literal wire rather than acquiring another decoding seam.
     technical = share_exact_native_parent_facts(result) if stage == "author" else {"parents": result}

@@ -581,11 +581,18 @@ public sealed partial class GeneratorClient
             return false;
         }
         internal bool HasInlineMotionWrite => roots.Any(value =>
-            value.Op == "stfld" && value.Operand is FieldInfo field && value.Inputs.Count > 0
-            && (field.DeclaringType == typeof(Entity) && field.Name is "position" or "velocity"
-                    && CapturedMotionActor(value.Inputs[0], new())
+        {
+            if (value.Inputs.Count != 2) return false;
+            // A compound update may store through a component address. Only
+            // the destination counts: localAI can also read velocity on the RHS.
+            string target = value.Inputs[0];
+            if (value.Op == "stind.r4") return ContainsMotionVector(target, new());
+            if (value.Op != "stfld" || value.Operand is not FieldInfo field) return false;
+            return field.DeclaringType == typeof(Entity) && field.Name is "position" or "velocity"
+                    && CapturedMotionActor(target, new())
                 || field.DeclaringType == typeof(Microsoft.Xna.Framework.Vector2) && field.Name is "X" or "Y"
-                    && ContainsMotionVector(value.Inputs[0], new())));
+                    && ContainsMotionVector(target, new());
+        });
         private bool CapturedMotionActor(string id, HashSet<string> seen)
         {
             if (seen.Count >= 128 || !seen.Add(id) || !body.Values.TryGetValue(id, out var value)) return false;
