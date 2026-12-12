@@ -187,21 +187,30 @@ def _compact_model_view(reference: dict[str, Any], records: dict[str, dict[str, 
     same Python object, and an unselected path must still retain its graph.
     """
     ids = {identity: f"s{index}" for index, identity in enumerate(records)}
-    replacements = {tuple(path): ids[identity] for identity, record in records.items()
-                    for path in record["graphPaths"]}
+    replacements: dict[Any, Any] = {}
+    for identity, record in records.items():
+        for path in record["graphPaths"]:
+            branch = replacements
+            for part in path[:-1]:
+                branch = branch.setdefault(part, {})
+            branch[path[-1]] = ids[identity]
 
-    def visit(value: Any, path: tuple) -> Any:
-        if path in replacements:
+    def visit(value: Any, branch: dict | str | None = None) -> Any:
+        if isinstance(branch, str):
             diagnostic = _identity_failure_capture(value, selected_key="identitySelected")
-            return {"nativeCSharpSourceRef": replacements[path],
+            return {"nativeCSharpSourceRef": branch,
                     **({"graphCapture": diagnostic} if diagnostic else {})}
         if isinstance(value, dict):
-            return {key: visit(child, (*path, key)) for key, child in value.items()}
+            if branch:
+                return {key: visit(child, branch.get(key)) for key, child in value.items()}
+            return {key: visit(child) for key, child in value.items()}
         if isinstance(value, list):
-            return [visit(child, (*path, index)) for index, child in enumerate(value)]
+            if branch:
+                return [visit(child, branch.get(index)) for index, child in enumerate(value)]
+            return [visit(child) for child in value]
         return value if type(value) in (str, int, float, bool, type(None)) else copy.deepcopy(value)
 
-    out = {key: visit(child, (key,)) for key, child in reference.items() if key != "nativeCSharpSource"}
+    out = {key: visit(child, replacements.get(key)) for key, child in reference.items() if key != "nativeCSharpSource"}
     if not records:
         return out, copy.deepcopy(calls)
     out["nativeCSharpSourceReading"] = SOURCE_READING
@@ -499,11 +508,24 @@ def known_native_csharp_context(reference: dict[str, Any]) -> bool:
 
 
 def has_native_csharp_reference(value: Any) -> bool:
-    if known_native_csharp_program(value):
-        return True
-    if isinstance(value, dict):
-        return any(has_native_csharp_reference(child) for child in value.values())
-    return isinstance(value, list) and any(has_native_csharp_reference(child) for child in value)
+    if not isinstance(value, (dict, list)):
+        return False
+    pending = [value]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        identity = id(node)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if isinstance(node, dict):
+            if "nativeCSharpSourceRef" in node and known_native_csharp_program(node):
+                return True
+            children = node.values()
+        else:
+            children = node
+        pending.extend(child for child in children if isinstance(child, (dict, list)))
+    return False
 
 
 def prune_native_csharp_records(reference: dict[str, Any]) -> dict[str, Any]:
