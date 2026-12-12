@@ -672,6 +672,9 @@ def parent_context_for_stage(parents: dict[str, Any] | list[dict[str, Any]], *, 
             if not apply_whole_method_author(packet["raw"], whole_sources[label]):
                 raise ValueError("Whole-method Author source did not bind to emitted context")
         briefs[label] = brief
+    if stage == "author":
+        from .whole_method_author import omit_graph_build_receipts
+        omit_graph_build_receipts(result)
     # Author already has the shared-fact transport contract. Presentation stages
     # keep their existing literal wire rather than acquiring another decoding seam.
     technical = share_exact_native_parent_facts(result) if stage == "author" else {"parents": result}

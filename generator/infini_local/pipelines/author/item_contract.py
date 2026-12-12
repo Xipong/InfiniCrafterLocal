@@ -5,6 +5,7 @@ import json
 from functools import cache
 from typing import Any, Iterable, Mapping
 
+import infini_local.core.runtime_authoring.capability_registry as _registry
 from infini_local.core.runtime_authoring.capability_registry import RUNTIME_PROGRAM_API_VERSION, RUNTIME_PROGRAM_SCHEMA
 from infini_local.core.runtime_authoring.program_schema import (
     author_item_repair_schema as _repair_schema,
@@ -178,6 +179,9 @@ def _generation_author_schema() -> dict[str, Any]:
     return schema
 
 
+_DEFAULT_CAPABILITY_REGISTRY = _registry.CAPABILITY_REGISTRY
+
+
 @cache
 def _generation_provider_schema_text() -> str:
     # This schema is derived from the process's static capability registry,
@@ -187,6 +191,8 @@ def _generation_provider_schema_text() -> str:
 
 
 def author_item_generation_provider_schema() -> dict[str, Any]:
+    if _registry.CAPABILITY_REGISTRY is not _DEFAULT_CAPABILITY_REGISTRY:
+        return author_item_provider_response_schema(local_schema=_generation_author_schema())
     # A provider may mutate its request. Keep the cached representation immutable.
     return json.loads(_generation_provider_schema_text())
 

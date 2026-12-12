@@ -284,7 +284,9 @@ def test_static_guidance_never_launders_dynamic_sources_into_instruction_prefix(
         assert "UNTRUSTED" not in prefix
         assert "UNTRUSTED" in suffix
         assert "sourceWireUnits" not in prefix
-        assert set(static) == set(author._AUTHOR_CACHE_PREFIX_KEYS if root == "A" else author._REPAIR_CACHE_PREFIX_KEYS)
+        assert set(static) == ({
+            "priorityHeader", "runtimeProgramInvariants", "runtimeCapabilityContract", "requiredJsonShape",
+        } if root == "A" else set(author._REPAIR_CACHE_PREFIX_KEYS))
         raw = changed["parents"][root]["packet"]["raw"]
         assert raw["item"]["axePower"] == 13
         assert raw["item"]["tooltipLines"] == variant["tooltipLines"]

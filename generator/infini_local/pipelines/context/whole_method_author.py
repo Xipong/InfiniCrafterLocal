@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any
 
 from .author_mechanics_policy import _bound_candidates, _definition
@@ -365,3 +366,63 @@ def apply_whole_method_author(raw: dict, choices: list[dict]) -> bool:
     residual_reading = _RESIDUAL_READING if any(choice['residual'] for choice in choices) else ''
     raw['item']['parentSourceGraphReading'] = _READING + residual_reading + ' ' + raw['item'].get('parentSourceGraphReading', '')
     return True
+
+
+_MVID = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
+_SHA256 = re.compile(r'[0-9a-f]{64}')
+_EXPORT_LIMITS = {'nodes', 'edges', 'helperDepth', 'characters', 'allocatedCharacters',
+                  'reservedCatalogCoverageCharacters', 'discoveryNodes', 'discoveryEdges'}
+
+
+def omit_graph_build_receipts(parents: dict) -> None:
+    """Lossy Author normalization on stage-owned graphs, after source binding.
+
+    Discovery limits, ranking and build fingerprints are useful to the extractor
+    but are not gameplay. Keep the actual omission counts, coverage, provenance
+    names, actor selection kind, blocked reads, edges and unresolved reasons.
+    Never collapse distinct builds of a module or bodies of a named method.
+    """
+    graphs = []
+    modules, methods = {}, {}
+    for parent in parents.values():
+        raw = parent.get('packet', {}).get('raw', {})
+        item = raw.get('item')
+        if 'generatedParent' in raw or not isinstance(item, dict) or 'parentSourceGraph' not in item:
+            continue
+        graph = item['parentSourceGraph']
+        if (not _known_graph(graph) or graph.get('source') != 'parent_reachable_compiled_source_graph'
+                or type(graph.get('version')) is not int or graph['version'] != 1
+                or not isinstance(graph.get('scope'), str) or not graph['scope']
+                or not isinstance(graph.get('unresolved'), list) or not isinstance(graph.get('roots'), list)
+                or any(type(graph.get(key)) is not int or graph[key] < 0 for key in
+                       ('omittedNodeCount', 'omittedEdgeCount', 'omittedRootCount', 'omittedBodyCount'))
+                or graph.get('completeness') not in ('partial_source_graph', 'bounded_source_graph; runtime_dispatch_unknown')
+                or not isinstance(graph.get('limits'), dict) or graph['limits'].keys() != _EXPORT_LIMITS
+                or any(type(n) is not int or not 0 <= n <= 2147483647 for n in graph['limits'].values())):
+            return
+        for module in graph['modules']:
+            name, mvid = module.get('assembly'), module['mvid']
+            if (not isinstance(name, str) or not name or not _MVID.fullmatch(mvid)
+                    or modules.setdefault(name, mvid) != mvid):
+                return
+        for node in graph['nodes']:
+            member = graph['members'][node['method']]
+            key = graph['modules'][member['module']]['assembly'], member['name']
+            digest = node.get('sha256')
+            if (not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+                    or methods.setdefault(key, digest) != digest):
+                return
+        graphs.append(graph)
+
+    for graph in graphs:
+        del graph['limits']
+        for module in graph['modules']:
+            del module['mvid']
+        for node in graph['nodes']:
+            del node['sha256']
+            if node.get('sourceSelection') in ('mechanical_core', 'optional_source'):
+                del node['sourceSelection']
+            identity = node.get('nativeIdentity')
+            if (isinstance(identity, dict) and identity.get('selection') == 'certified_receiver_identity_cfg'
+                    and type(identity.get('selectedEdgeCount')) is int and 0 <= identity['selectedEdgeCount'] <= 2147483647):
+                del identity['selectedEdgeCount']

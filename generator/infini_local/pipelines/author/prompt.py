@@ -6,6 +6,7 @@ from functools import cache
 from typing import Any, Mapping, Sequence
 
 from infini_local.core.item_identity_tools import item_field
+import infini_local.core.runtime_authoring.capability_registry as _registry
 from infini_local.core.runtime_authoring.capability_registry import (
     BINDING_ACTION_REGISTRY,
     CAPABILITY_REGISTRY,
@@ -147,8 +148,10 @@ def _source_unit_readings(instances: Sequence[tuple[int, str, Mapping[str, Any],
     return readings
 
 
-@cache
-def _source_unit_registry():
+_DEFAULT_CAPABILITY_REGISTRY = CAPABILITY_REGISTRY
+
+
+def _build_source_unit_registry():
     """Plan fixed wire-unit scopes once, independently of captured parents."""
     scopes: dict[tuple[str, str, tuple[tuple[str, Any], ...]], dict[str, list[str]]] = {}
     source_specs: dict[tuple[str, str, tuple[tuple[str, Any], ...]], dict[str, Any]] = {}
@@ -202,6 +205,9 @@ def _source_unit_registry():
     return scopes, source_specs
 
 
+_default_source_unit_registry = cache(_build_source_unit_registry)
+
+
 def source_wire_units_for_llm(
     parent_packets: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -210,7 +216,8 @@ def source_wire_units_for_llm(
     Final paths supply the scope; a bare legacy leaf name cannot establish its
     units. Boolean projections are excluded; alternative paths explain units, not original Author choices.
     """
-    scopes, source_specs = _source_unit_registry()
+    scopes, source_specs = (_default_source_unit_registry() if CAPABILITY_REGISTRY is _DEFAULT_CAPABILITY_REGISTRY
+                            else _build_source_unit_registry())
     if parent_packets is not None:
         # Only raw.item and raw.generatedParent can be units owners. Do not
         # project projectile graphs a second time just to look for item fields.
@@ -424,8 +431,10 @@ def realization_execution_truth_for_llm() -> dict[str, str]:
     }
 
 
-@cache
-def author_instruction_text() -> str:
+_DEFAULT_SOURCE_INTERPRETATION = source_interpretation_for_llm
+
+
+def _build_author_instruction_text() -> str:
     """Canonical builder-owned instructions, independent of parents and transport."""
     return json.dumps({
         "priorityHeader": planner_priority_header_for_llm(),
@@ -433,6 +442,19 @@ def author_instruction_text() -> str:
         "runtimeCapabilityContract": engine_runtime_capability_contract_for_llm(),
         "requiredJsonShape": author_item_prompt_shape_card(),
     }, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+_default_author_instruction_text = cache(_build_author_instruction_text)
+
+
+def author_instruction_text() -> str:
+    # Only the canonical immutable registry has a process-wide snapshot.
+    # Alternate contract owners (including fixture registries) need a fresh view.
+    if (CAPABILITY_REGISTRY is _DEFAULT_CAPABILITY_REGISTRY
+            and _registry.CAPABILITY_REGISTRY is _DEFAULT_CAPABILITY_REGISTRY
+            and source_interpretation_for_llm is _DEFAULT_SOURCE_INTERPRETATION):
+        return _default_author_instruction_text()
+    return _build_author_instruction_text()
 
 
 def build_llm_author_case(a: dict[str, Any], b: dict[str, Any], key: str) -> dict[str, Any]:

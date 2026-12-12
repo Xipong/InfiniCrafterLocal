@@ -129,11 +129,20 @@ def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[d
                 continue
         else:
             alternative = record
-        if best_size is None:
-            best_size, best_view = measured_view(chosen)
         selection = {key: (alternative if key == identity else chosen[key]) for key in records
                      if key == identity or key in chosen}
         size, view = measured_view(selection)
+        if best_size is None:
+            # The measurement stage only shares complete strings, and the
+            # verifier above excludes draw/lifecycle paths from these records.
+            # A whole candidate must carry the original code literal at least
+            # once. If the entire specialized packet is smaller than just
+            # that literal, preparing the losing full packet proves nothing.
+            if (identity in chosen and alternative["coverage"] == "identity_specialized_method"
+                    and size < len(json.dumps(record["code"], ensure_ascii=False))):
+                chosen, best_size, best_view = selection, size, view
+                continue
+            best_size, best_view = measured_view(chosen)
         if size < best_size:
             chosen, best_size, best_view = selection, size, view
     if best_view is None:

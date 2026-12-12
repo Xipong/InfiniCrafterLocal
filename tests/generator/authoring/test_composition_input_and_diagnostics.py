@@ -170,13 +170,8 @@ def test_source_reading_guidance_is_delivered_once_outside_optional_concept(monk
     # A source semantics update must reach the actual static request without
     # becoming a required output field or a second copy in advisory prose.
     guide['source_probe'] = 'SOURCE_INTERPRETATION_SENTINEL'
-    with monkeypatch.context() as source_patch:
-        source_patch.setattr(prompt, 'source_interpretation_for_llm', lambda: deepcopy(guide))
-        prompt.author_instruction_text.cache_clear()
-        try:
-            request, _, _ = author.build_initial_author_request({}, {}, 'source-guide', model_name='offline')
-        finally:
-            prompt.author_instruction_text.cache_clear()
+    monkeypatch.setattr(prompt, 'source_interpretation_for_llm', lambda: deepcopy(guide))
+    request, _, _ = author.build_initial_author_request({}, {}, 'source-guide', model_name='offline')
     sent = _serialized_chat_request(monkeypatch, request)
     packet = request_dossier(sent, declaration=request)
     assert packet['runtimeCapabilityContract']['catalog']['fieldGuide']['sourceInterpretation'] == guide

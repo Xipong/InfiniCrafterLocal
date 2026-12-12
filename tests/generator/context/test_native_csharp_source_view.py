@@ -430,7 +430,7 @@ def test_actual_author_keeps_fuller_source_before_size_with_opaque_runtime_unkno
 
 
 @pytest.mark.parametrize("valid_specialization", [True, False])
-def test_full_method_coverage_precedes_size_and_only_proved_specialization_can_shrink_it(valid_specialization):
+def test_full_method_coverage_precedes_size_and_only_proved_specialization_can_shrink_it(monkeypatch, valid_specialization):
     reference, calls, record = _specialized_fixture()
     graph = reference["motion"]["programs"][0]
     graph["observations"] = graph["observations"][:1]
@@ -445,10 +445,23 @@ def test_full_method_coverage_precedes_size_and_only_proved_specialization_can_s
     if not valid_specialization:
         specialized["proof"]["identityPredicates"] = {"Projectile.type": 817, "Projectile.aiStyle": 29}
     before = copy.deepcopy((reference, calls))
+    from infini_local.pipelines.context import native_csharp_source as source_module
+    prepared_lengths = []
+    actual = source_module.parent_context_for_stage
+
+    def track(parents, **kwargs):
+        packed = parents["A"]["packet"]["raw"]["directProjectile"]["attackReference"]
+        prepared_lengths.append(len(json.dumps(packed)))
+        return actual(parents, **kwargs)
+
+    monkeypatch.setattr(source_module, "parent_context_for_stage", track)
     projected, _ = native_csharp_source_for_llm(reference, calls)
     selected = projected["nativeCSharpSource"]["records"][0]
     expected = specialized if valid_specialization else record
     assert (selected["coverage"], selected["code"]) == (expected["coverage"], expected["code"])
+    assert len(prepared_lengths) == int(valid_specialization)
+    if prepared_lengths:
+        assert prepared_lengths[0] < len(record["code"])
     assert (reference, calls) == before
 
 
