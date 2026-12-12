@@ -57,14 +57,18 @@ def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
 
 
+_AMMO_PROFILES = ("projectileRaw", "weaponShootFieldProjectileRaw", "nativeReplacementProjectileRaw",
+                  "playerInventoryProjectileRaw", "fallbackProjectileRaw")
+_PROFILE_ROOTS = ("directProjectileRaw", "effectiveProjectileRaw")
+
+
 def _profiles(item: dict):
     """Only shipped projectile-profile owners, never arbitrary item metadata."""
     from .native_references import known_projectile_references
-    pending = [item.get('directProjectileRaw'), item.get('effectiveProjectileRaw')]
+    pending = [item.get(key) for key in _PROFILE_ROOTS]
     ammo = item.get('ammoRaw')
     if isinstance(ammo, dict):
-        for key in ('projectileRaw', 'weaponShootFieldProjectileRaw', 'nativeReplacementProjectileRaw',
-                    'playerInventoryProjectileRaw', 'fallbackProjectileRaw'):
+        for key in _AMMO_PROFILES:
             value = ammo.get(key)
             pending.extend(value if isinstance(value, list) else [value])
     seen = set()
@@ -183,8 +187,12 @@ def _body_plan(graph: dict[str, Any], node: dict[str, Any]) -> tuple[dict[int, A
     return ({}, residual) if residual is not None else None
 
 
-def prepare_whole_method_author(item: dict) -> tuple[dict, list[dict]]:
-    """Select only unchanged whole bodies tied to one exact parent definition."""
+def prepare_whole_method_author(item: dict, *, borrow_unchanged: bool = False) -> tuple[dict, list[dict]]:
+    """Select only unchanged whole bodies tied to one exact parent definition.
+
+    The Author card builder reads its input and detaches the emitted view.
+    At that seam an alternative can borrow unchanged raw capture subtrees.
+    """
     from .mechanics_context import _author_source_graph, _source
     if item.get('generatedData') or not isinstance(item.get('parentSourceGraph'), dict):
         return item, []
@@ -238,14 +246,8 @@ def prepare_whole_method_author(item: dict) -> tuple[dict, list[dict]]:
     if not choices:
         return item, []
     selected = {tuple(choice['definition']) for choice in choices}
-    result = dict(item)
-    try:
-        for key in ('directProjectileRaw', 'effectiveProjectileRaw', 'ammoRaw'):
-            if key in item:
-                result[key] = copy.deepcopy(item[key])
-    except RecursionError:
-        return item, []
-    for profile in _profiles(result):
+    overrides = {}
+    for profile in _profiles(item):
         if _source(profile) is None:
             continue
         reference, mechanics = profile['attackReference'], profile['mechanicsSource']
@@ -254,17 +256,60 @@ def prepare_whole_method_author(item: dict) -> tuple[dict, list[dict]]:
         if not bound:
             continue
         removed = {i for _, i, _ in bound}
-        # Superseded approximate bodies must not remain as a second truth, nor
-        # supply excludedCallOffsets/spawnTypeCandidates to child filtering.
-        mechanics['records'] = [r for i, r in enumerate(mechanics['records']) if i not in removed]
+        definitions = {_definition(strict) for strict, _, _ in bound}
+        gaps = list(mechanics['unresolved'])
         for strict, _, approximate in bound:
             for gap in approximate.get('unresolved', []):
                 marker = strict['method'] + ':superseded_identity_approximation:' + gap
-                if marker not in mechanics['unresolved']:
-                    mechanics['unresolved'].append(marker)
-            for record in reference['nativeCSharpSource']['records']:
-                if _definition(record) == _definition(strict):
-                    record.pop('identitySpecialized', None)
+                if marker not in gaps:
+                    gaps.append(marker)
+        # Superseded approximations can no longer filter child calls. Keep the
+        # huge capture and its untouched definitions under their original owner.
+        mechanics = {**mechanics, 'unresolved': gaps,
+                     'records': [r for i, r in enumerate(mechanics['records']) if i not in removed]}
+        source = reference['nativeCSharpSource']
+        records = [{k: v for k, v in record.items() if k != 'identitySpecialized'}
+                   if _definition(record) in definitions and 'identitySpecialized' in record else record
+                   for record in source['records']]
+        reference = {**reference, 'nativeCSharpSource': {**source, 'records': records}}
+        overrides[id(profile)] = {**profile, 'attackReference': reference, 'mechanicsSource': mechanics}
+
+    from .native_references import known_projectile_references
+
+    def rewrite(profile: Any) -> Any:
+        if not isinstance(profile, dict):
+            return profile
+        result = overrides.get(id(profile), profile)
+        links = result.get('referencedProjectiles')
+        if not known_projectile_references(links):
+            return result
+        rows = links['references']
+        changed = rows
+        for index, row in enumerate(rows):
+            old = row.get('profile')
+            child = rewrite(old)
+            if child is not old:
+                if changed is rows:
+                    changed = rows.copy()
+                changed[index] = {**row, 'profile': child}
+        return {**result, 'referencedProjectiles': {**links, 'references': changed}} if changed is not rows else result
+
+    try:
+        result = dict(item)
+        for key in _PROFILE_ROOTS:
+            if key in item:
+                result[key] = rewrite(item[key])
+        ammo = item.get('ammoRaw')
+        if isinstance(ammo, dict):
+            result['ammoRaw'] = {**ammo, **{
+                key: [rewrite(row) for row in ammo[key]] if isinstance(ammo[key], list) else rewrite(ammo[key])
+                for key in _AMMO_PROFILES if key in ammo}}
+        if not borrow_unchanged:
+            for key in (*_PROFILE_ROOTS, 'ammoRaw'):
+                if key in result:
+                    result[key] = copy.deepcopy(result[key])
+    except RecursionError:
+        return item, []
     return result, choices
 
 

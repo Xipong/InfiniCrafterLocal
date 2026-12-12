@@ -465,18 +465,21 @@ def build_llm_author_case(a: dict[str, Any], b: dict[str, Any], key: str) -> dic
         "B": {"packet": raw_parent_card_for_llm(b, attack_source_memo=attack_source_memo)},
     }
     from infini_local.pipelines.context.whole_method_author import prepare_whole_method_author
-    prepared_a, choice_a = prepare_whole_method_author(a)
-    prepared_b, choice_b = prepare_whole_method_author(b)
+    prepared_a, choice_a = prepare_whole_method_author(a, borrow_unchanged=True)
+    prepared_b, choice_b = prepare_whole_method_author(b, borrow_unchanged=True)
     # Presentation of expression trees must not choose a different source
     # authority when both a strict whole method and a scoped view are available.
     compare_sources = bool(choice_a or choice_b)
-    context = parent_context_for_stage(parents, stage="author", graph_expressions=not compare_sources)
-    compact_context = compact_author_parent_context(context)
+    if not compare_sources:
+        attack_source_memo.clear()
+    compact_context = compact_author_parent_context(
+        parent_context_for_stage(parents, stage="author", graph_expressions=not compare_sources), owned=True)
     if choice_a or choice_b:
         alternatives = {
             "A": {"packet": raw_parent_card_for_llm(prepared_a, attack_source_memo=attack_source_memo)} if choice_a else parents["A"],
             "B": {"packet": raw_parent_card_for_llm(prepared_b, attack_source_memo=attack_source_memo)} if choice_b else parents["B"],
         }
+        attack_source_memo.clear()
         try:
             candidate = parent_context_for_stage(
                 alternatives, stage="author", whole_sources={"A": choice_a, "B": choice_b}, graph_expressions=False)
@@ -486,7 +489,7 @@ def build_llm_author_case(a: dict[str, Any], b: dict[str, Any], key: str) -> dic
         # profiles, not just an optimistic subtraction of method body sizes.
         encode = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         if candidate is not None:
-            compact_candidate = compact_author_parent_context(candidate)
+            compact_candidate = compact_author_parent_context(candidate, owned=True)
             if len(encode(compact_candidate)) < len(encode(compact_context)):
                 compact_context = compact_candidate
     return {

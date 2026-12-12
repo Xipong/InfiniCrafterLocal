@@ -382,3 +382,14 @@ def test_two_distinct_pooled_strings_keep_both_original_indices_and_types():
     assert expand_source_text(projected) == source
     assert projected["parents"] == source["parents"]
     assert all(set(value) == {"sourceTextValueParts"} for value in projected["nativeSourceFacts"])
+
+
+def test_owned_context_compares_alternatives_without_copying_unedited_branches():
+    source = _context()
+    untouched = {"future": [{"data": "literal"}]}
+    source["untouched"] = untouched
+    before = copy.deepcopy(source)
+    compact = compact_author_parent_context(source, owned=True)
+    assert compact == compact_author_parent_context(source)
+    assert compact["untouched"] is untouched
+    assert source == before

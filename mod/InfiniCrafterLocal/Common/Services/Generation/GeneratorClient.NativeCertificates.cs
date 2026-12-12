@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.IO;
@@ -26,7 +27,9 @@ public sealed partial class GeneratorClient
             byte[] image = File.ReadAllBytes(path);
             var assembly = Mono.Cecil.AssemblyDefinition.ReadAssembly(new MemoryStream(image, writable: false));
             if (assembly.MainModule.Mvid != typeof(Player).Module.ModuleVersionId) { assembly.Dispose(); return null; }
-            return new NativeMetadata(assembly, new PEReader(new MemoryStream(image, writable: false)));
+            // Share the private, read-only snapshot with Cecil instead of
+            // retaining a second copy of the native code section.
+            return new NativeMetadata(assembly, new PEReader(ImmutableCollectionsMarshal.AsImmutableArray(image)));
         }
         catch { return null; }
     });

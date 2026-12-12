@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -94,10 +95,9 @@ public sealed partial class GeneratorClient
 
     private sealed class NativeCSharpModule : IDisposable
     {
-        internal readonly byte[] Bytes;
+        private readonly ImmutableArray<byte> image;
         internal readonly string Path, Sha256;
         internal readonly Guid Mvid;
-        private readonly MemoryStream stream;
         internal readonly PEReader Reader;
         private PEFile? file;
         private NativeCSharpResolver? resolver;
@@ -118,34 +118,44 @@ public sealed partial class GeneratorClient
             if (typeSystem is not null) return typeSystem;
             _ = nativeCSharpDecompilerVerified.Value;
             var createdResolver = new NativeCSharpResolver(Path, cancellation);
+            // ILSpy owns its reader (including failed initializations), never
+            // the verifier's. Both read the same private immutable PE snapshot.
+            var decompilerReader = new PEReader(image);
             PEFile? createdFile = null;
             try
             {
-                createdFile = new PEFile(Path, new MemoryStream(Bytes, writable: false), PEStreamOptions.PrefetchEntireImage);
+                createdFile = new PEFile(Path, decompilerReader);
                 var created = new DecompilerTypeSystem(createdFile, createdResolver,
                     new DecompilerSettings { ThrowOnAssemblyResolveErrors = true });
                 cancellation.ThrowIfCancellationRequested();
                 file = createdFile; resolver = createdResolver; typeSystem = created;
                 return created;
             }
-            catch { createdFile?.Dispose(); createdResolver.Dispose(); throw; }
+            catch
+            {
+                if (createdFile is null) decompilerReader.Dispose(); else createdFile.Dispose();
+                createdResolver.Dispose();
+                throw;
+            }
             finally { createdResolver.Cancellation = CancellationToken.None; }
         }
 
         internal NativeCSharpModule(string path, byte[] bytes, Guid expected)
         {
             if (bytes.Length == 0 || bytes.Length > NativeCSharpPeLimit) throw new NotSupportedException("csharp_pe_size_bound");
-            Path = path; Bytes = bytes; Sha256 = CSharpHash(bytes);
-            stream = new MemoryStream(bytes, writable: false);
+            // Take ownership of File.ReadAllBytes' private buffer. With a
+            // MemoryStream, PEReader copies the entire .text section on the
+            // first method access in addition to the already resident image.
+            Path = path; image = ImmutableCollectionsMarshal.AsImmutableArray(bytes); Sha256 = CSharpHash(bytes);
             PEReader? reader = null;
             try
             {
-                Reader = reader = new PEReader(stream, PEStreamOptions.LeaveOpen);
+                Reader = reader = new PEReader(image);
                 var metadata = Reader.GetMetadataReader();
                 Mvid = metadata.GetGuid(metadata.GetModuleDefinition().Mvid);
                 if (Mvid != expected) throw new NotSupportedException("csharp_pe_mvid_mismatch");
             }
-            catch { reader?.Dispose(); stream.Dispose(); throw; }
+            catch { reader?.Dispose(); throw; }
         }
 
         internal unsafe void Verify(MethodInfo method)
@@ -200,7 +210,7 @@ public sealed partial class GeneratorClient
             typeSystem = null;
             file?.Dispose(); file = null;
             resolver?.Dispose(); resolver = null;
-            Reader.Dispose(); stream.Dispose();
+            Reader.Dispose();
         }
     }
 

@@ -111,13 +111,41 @@ def _source_sites(value: dict[str, Any]) -> dict[str, Any] | None:
     return result if _size(result) < _size(value) else None
 
 
-def compact_author_parent_context(context: dict[str, Any]) -> dict[str, Any]:
+def _map_dict(value: dict, transform, owned: bool) -> dict:
+    if not owned:
+        return {key: transform(key, child) for key, child in value.items()}
+    result = value
+    for key, child in value.items():
+        updated = transform(key, child)
+        if updated is not child:
+            if result is value:
+                result = value.copy()
+            result[key] = updated
+    return result
+
+
+def _map_list(value: list, transform, owned: bool) -> list:
+    if not owned:
+        return [transform(child) for child in value]
+    result = value
+    for index, child in enumerate(value):
+        updated = transform(child)
+        if updated is not child:
+            if result is value:
+                result = value.copy()
+            result[index] = updated
+    return result
+
+
+def compact_author_parent_context(context: dict[str, Any], *, owned: bool = False) -> dict[str, Any]:
     """Keep all current-stage facts with a self-contained, reversible notation.
 
     No provider/runtime schema or additional model action is involved. Existing
     source references retain their indices and scopes. Shared code blocks have
     a separate, explicitly named table and never change nativeSourceFacts indices.
     Literal/generated data and unrecognized rows are never interpreted.
+    An owned stage view can share unchanged branches between alternatives;
+    neither branch is mutated while selecting the final wire representation.
     """
     has_long_condition = False
     has_diagnostics = False
@@ -147,30 +175,29 @@ def compact_author_parent_context(context: dict[str, Any]) -> dict[str, Any]:
     # A future literal using our output notation cannot be distinguished from
     # a projected row by the reader. Keep the complete context literal instead.
     if collision(context):
-        return copy.deepcopy(context)
+        return context if owned else copy.deepcopy(context)
     used: set[str] = set()
 
     def visit(value: Any) -> Any:
         if isinstance(value, list):
-            return [visit(child) for child in value]
+            return _map_list(value, visit, owned)
         if not isinstance(value, dict):
-            return copy.deepcopy(value)
+            return value if owned else copy.deepcopy(value)
         sites = _source_sites(value)
         if sites is not None:
             used.add("sourceLocations")
             return sites
-        result = {}
-        for key, child in value.items():
+        def update(key: str, child: Any) -> Any:
             if key in _LITERAL_KEYS:
-                result[key] = copy.deepcopy(child)
-            elif key == "unresolved" and isinstance(child, list):
+                return child if owned else copy.deepcopy(child)
+            if key == "unresolved" and isinstance(child, list):
                 grouped = _diagnostic_runs(child)
                 if grouped != child:
                     used.add("unresolvedDiagnostics")
-                result[key] = grouped
-            else:
-                result[key] = visit(child)
-        return result
+                    return grouped
+                return child if owned else grouped
+            return visit(child)
+        return _map_dict(value, update, owned)
 
     selected = context
     if has_diagnostics:
@@ -180,9 +207,9 @@ def compact_author_parent_context(context: dict[str, Any]) -> dict[str, Any]:
             result = {"parentContextNotation": {key: text for key, text in guides.items() if key in used}, **result}
             if _size(result) < _size(context):
                 selected = result
-    text = compact_author_source_text(selected)
+    text = compact_author_source_text(selected, owned=owned)
     if has_long_condition:
-        text = _share_local_entry_condition(text)
+        text = _share_local_entry_condition(text, owned=owned)
     return _compact_native_runs(text)
 
 
@@ -207,7 +234,7 @@ _SOURCE_CODE_COVERAGE = {
 _TextGroups = dict[tuple[str, str], list[tuple[dict[str, Any], str, int | None]]]
 
 
-def compact_author_source_text(context: dict[str, Any]) -> dict[str, Any]:
+def compact_author_source_text(context: dict[str, Any], *, owned: bool = False) -> dict[str, Any]:
     """Collect both alternatives once; materialize only profitable edits.
 
     Adding a pooled body can shorten a group's common blocks. Compare the
@@ -244,7 +271,7 @@ def compact_author_source_text(context: dict[str, Any]) -> dict[str, Any]:
     has_pooled = False
     for row in records(context):
         if _SOURCE_TEXT_KEYS.intersection(row):
-            return copy.deepcopy(context)
+            return context if owned else copy.deepcopy(context)
         method, coverage = row.get("method"), row.get("coverage")
         if (isinstance(method, str) and isinstance(coverage, str)
                 and coverage in _SOURCE_CODE_COVERAGE):
@@ -258,13 +285,13 @@ def compact_author_source_text(context: dict[str, Any]) -> dict[str, Any]:
     best = context
     alternatives = (inline, pooled) if has_pooled else (inline,)
     for groups in alternatives:
-        proposal = _compact_author_source_text(context, groups)
+        proposal = _compact_author_source_text(context, groups, owned=owned)
         if proposal is not context and _size(proposal) < _size(best):
             best = proposal
-    return copy.deepcopy(context) if best is context else best
+    return copy.deepcopy(context) if best is context and not owned else best
 
 
-def _compact_author_source_text(context: dict[str, Any], groups: _TextGroups) -> dict[str, Any]:
+def _compact_author_source_text(context: dict[str, Any], groups: _TextGroups, *, owned: bool) -> dict[str, Any]:
     """Plan exact prefix, distinct middle and suffix without modifying the input.
 
     Method and coverage only group comparisons. Actual character equality
@@ -326,10 +353,10 @@ def _compact_author_source_text(context: dict[str, Any], groups: _TextGroups) ->
     def project(value: Any) -> Any:
         if isinstance(value, dict):
             row = edits.get(id(value), value)
-            return {k: copy.deepcopy(v) if k in _LITERAL_KEYS else project(v) for k, v in row.items()}
+            return _map_dict(row, lambda k, v: (v if owned else copy.deepcopy(v)) if k in _LITERAL_KEYS else project(v), owned)
         if isinstance(value, list):
-            return [project(v) for v in value]
-        return copy.deepcopy(value)
+            return _map_list(value, project, owned)
+        return value if owned else copy.deepcopy(value)
 
     if changed_facts:
         context = {**context, "nativeSourceFacts": [changed_facts.get(i, v) for i, v in enumerate(facts)]}
@@ -346,7 +373,7 @@ _ENTRY_CONDITION_READING = (
 )
 
 
-def _share_local_entry_condition(context: dict[str, Any]) -> dict[str, Any]:
+def _share_local_entry_condition(context: dict[str, Any], *, owned: bool = False) -> dict[str, Any]:
     """Reference one long, verbatim sibling guard instead of repeating its text.
 
     No source is parsed or inferred. Each changed record retains the full
@@ -361,16 +388,16 @@ def _share_local_entry_condition(context: dict[str, Any]) -> dict[str, Any]:
         return isinstance(value, list) and any(collision(v) for v in value)
 
     if collision(context):
-        return copy.deepcopy(context)
+        return context if owned else copy.deepcopy(context)
     changed = False
 
     def visit(value: Any) -> Any:
         nonlocal changed
         if isinstance(value, list):
-            return [visit(v) for v in value]
+            return _map_list(value, visit, owned)
         if not isinstance(value, dict):
-            return copy.deepcopy(value)
-        result = {k: copy.deepcopy(v) if k in _LITERAL_KEYS else visit(v) for k, v in value.items()}
+            return value if owned else copy.deepcopy(value)
+        result = _map_dict(value, lambda k, v: (v if owned else copy.deepcopy(v)) if k in _LITERAL_KEYS else visit(v), owned)
         code, condition = result.get("code"), result.get("entryCondition")
         if (isinstance(code, str) and isinstance(condition, str) and len(condition) >= _MIN_ENTRY_CONDITION
                 and "sourceTextParts" not in result
@@ -389,7 +416,7 @@ def _share_local_entry_condition(context: dict[str, Any]) -> dict[str, Any]:
         return result
     old_reading = result.get("sourceTextNotation")
     if old_reading is not None and not isinstance(old_reading, str):
-        return copy.deepcopy(context)
+        return context if owned else copy.deepcopy(context)
     result["sourceTextNotation"] = ((old_reading + " ") if old_reading else "") + _ENTRY_CONDITION_READING
     return result if _size(result) < _size(context) else copy.deepcopy(context)
 

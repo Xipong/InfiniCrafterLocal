@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from typing import Any
 
@@ -370,7 +371,12 @@ def _compact_attack_source(reference: dict[str, Any], references: Any, *,
     if memo is not None:
         try:
             if json_value(inputs):
-                key = json.dumps(inputs, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                # This transient canonical encoding can be larger than the
+                # requested projection by orders of magnitude. Retain only
+                # its exact byte fingerprint, not another complete source dump.
+                key = hashlib.sha256(json.dumps(
+                    inputs, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+                ).encode("utf-8", errors="surrogatepass")).hexdigest()
         except (ValueError, TypeError, RecursionError):
             pass
         if key is not None and key in memo:
