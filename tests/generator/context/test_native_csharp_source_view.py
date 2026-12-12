@@ -590,3 +590,165 @@ def test_new_selection_cannot_claim_another_or_unbound_definition(selected_token
     graph['identitySelected'] = selected
     result, _ = native_csharp_source_for_llm(reference)
     assert result == reference
+
+
+def _overloads():
+    """Two MethodDefs, same name and IL, different signatures and IL/source maps."""
+    parent = _parent()
+    reference, calls = _parts(parent)
+    programs = reference["motion"]["programs"]
+    records = reference["nativeCSharpSource"]["records"]
+    for rows in (programs, records, calls):
+        rows[0]["metadataToken"] = 0x06000017
+        rows.append({**copy.deepcopy(rows[0]), "metadataToken": 0x06000018})
+    code = records[1]["code"].replace("NativeAI()", "NativeAI(int value)")
+    records[1].update(id="second-overload", code=code, codeSha256=hashlib.sha256(code.encode()).hexdigest(),
+                      graphPaths=[["motion", "programs", 1]])
+    records[1]["locations"][0].update(startLine=5, endLine=5)
+    records[1]["locations"][1].update(ilOffset=7, startLine=4, endLine=4)
+    programs[1]["predicates"][0]["at"] = 7
+    parent["directProjectileRaw"]["referencedProjectiles"]["references"][0]["sourceCallIndices"] = [0, 1]
+    return parent
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_author_binds_identical_il_overloads_and_their_own_predicate_lines(reverse):
+    parent = _overloads()
+    reference, calls = _parts(parent)
+    if reverse:
+        reference["nativeCSharpSource"]["records"].reverse()
+    before = copy.deepcopy(parent)
+    request, _, _ = build_initial_author_request(parent, {}, "method-def-overloads", model_name="offline")
+    profile = expand_native_source_references(request_dossier(json.loads(json.dumps(request))))[
+        "parents"]["A"]["packet"]["raw"]["directProjectile"]
+    source = unpack_attack_tables(profile["attackReference"])
+    assert known_native_csharp_context(source)
+    emitted = source["nativeCSharpSource"]["records"]
+    assert len(emitted) == 2
+    linked = profile["referencedProjectiles"]["sourceCalls"]
+    assert len(linked) == len(calls)
+    for index, call in enumerate(linked):
+        location = call["sourceLocation"]
+        program = source["motion"]["programs"][index]
+        assert program == {"nativeCSharpSourceRef": location["sourceRecord"]}
+        row, = [r for r in emitted if r["id"] == location["sourceRecord"]]
+        original, = [r for r in reference["nativeCSharpSource"]["records"] if r["metadataToken"] == calls[index]["metadataToken"]]
+        assert row["code"] == original["code"]
+        assert location["statement"]["locations"] == [original["locations"][0]]
+        predicate, = location["predicates"]
+        site, = predicate["sourceSites"]
+        assert site["locations"] == [original["locations"][1]]
+    assert parent == before
+
+
+@pytest.mark.parametrize("bad", ["call_token", "graph_token", "same_token", "oversize_token", "duplicate_location", "null_selection"])
+def test_ambiguous_definition_or_bad_mapping_keeps_original_graphs_and_calls(bad):
+    reference, calls = _parts(_overloads() if bad in {"call_token", "graph_token", "same_token"} else _parent())
+    record = reference["nativeCSharpSource"]["records"][0]
+    graph = reference["motion"]["programs"][0]
+    if bad == "call_token":
+        calls[0].pop("metadataToken")
+    elif bad == "graph_token":
+        graph.pop("metadataToken")
+    elif bad == "same_token":
+        record["metadataToken"] = reference["motion"]["programs"][1]["metadataToken"]
+    elif bad == "oversize_token":
+        record["metadataToken"] = graph["metadataToken"] = 0x106000001
+    elif bad == "duplicate_location":
+        record["locations"].append({"ilOffset": 10, "unresolved": "decompiler_source_location_unavailable"})
+    else:
+        graph["identitySelected"] = None
+    original = copy.deepcopy((reference, calls))
+    actual = native_csharp_source_for_llm(reference, calls)
+    assert actual == original
+    actual[0]["motion"]["programs"].clear()
+    actual[1].clear()
+    assert (reference, calls) == original
+
+
+@pytest.mark.parametrize("bad", ["empty", "wrong_edge", "bool_block", "bool_identity", "duplicate_at", "future_receipt"])
+def test_unwitnessed_guard_removal_never_replaces_the_full_body(bad):
+    reference, calls, record = _specialized_fixture()
+    selected = reference["motion"]["programs"][0]["identitySelected"]
+    receipt = copy.deepcopy(selected["identitySelection"])
+    selected["identitySelection"] = receipt
+    if bad == "empty":
+        receipt["selectedEdges"].clear()
+    elif bad == "wrong_edge":
+        record["identitySpecialized"]["proof"]["selectedEdges"].append(
+            {"at": 19, "block": 7, "op": "brtrue", "successor": 27})
+        record["identitySpecialized"]["proof"]["removedGuards"] = [19]
+    elif bad == "bool_block":
+        receipt["selectedEdges"][0]["block"] = False
+    elif bad == "bool_identity":
+        receipt["identityPredicates"]["Projectile.type"] = True
+    elif bad == "duplicate_at":
+        record["identitySpecialized"]["proof"]["selectedEdges"].append(
+            {**receipt["selectedEdges"][0], "successor": 27})
+    else:
+        receipt["futureCondition"] = "not established"
+    projected, linked = native_csharp_source_for_llm(reference, calls)
+    delivered, = projected["nativeCSharpSource"]["records"]
+    assert (delivered["coverage"], delivered["code"]) == ("whole_method", record["code"])
+    assert linked[0]["sourceLocation"]["statement"]["locations"] == [record["locations"][0]]
+
+
+@pytest.mark.parametrize("bad", ["guard", "windows", "identity"])
+def test_guarded_source_must_belong_to_the_captured_projectile_even_when_preferred(bad):
+    reference, calls = _parts(_parent())
+    record = reference["nativeCSharpSource"]["records"][0]
+    window = {"field": "type", "literal": 2 if bad == "windows" else 1, "guardOffset": 3}
+    reference["motion"]["programs"][0]["identityWindows"] = [window]
+    record.update(coverage="conditional_ast_regions", coveredWindows=[copy.deepcopy(window)], entryGuards=[{
+        "field": "Terraria.Projectile.type", "operator": "==", "literal": 2 if bad == "guard" else 1,
+        "ilOffset": 3, "scope": "only_if_original_guard_is_reached; enclosing_dispatch_unknown"}])
+    if bad == "identity":
+        reference["identityPredicates"]["Projectile.type"] = True
+    before = copy.deepcopy((reference, calls))
+    assert native_csharp_source_for_llm(reference, calls, preferred_source_records=[record["id"]]) == before
+
+
+def test_detached_projection_replaces_paths_not_shared_objects_or_other_namespaces():
+    reference, calls = _parts(_parent())
+    reference["draw"] = {"programs": reference["motion"]["programs"],
+                         "nativeCSharpSource": {"unresolved": ["independent capture"]}}
+    before = copy.deepcopy((reference, calls))
+    projected, linked = native_csharp_source_for_llm(reference, calls)
+    assert projected["motion"]["programs"] == [{"nativeCSharpSourceRef": "s0"}]
+    assert projected["draw"] == reference["draw"]
+    projected["draw"]["programs"][0]["observations"].clear()
+    projected["draw"]["nativeCSharpSource"]["unresolved"].clear()
+    linked[0]["sourceLocation"]["statement"]["locations"].clear()
+    assert (reference, calls) == before
+
+
+@pytest.mark.parametrize("bad", ["draw", "sourceMethods", "identitySelected", "stale_ref", "unknown_failure"])
+def test_source_projection_cannot_take_over_another_capture_or_drop_a_failure(bad):
+    reference, calls = _parts(_parent())
+    record = reference["nativeCSharpSource"]["records"][0]
+    graph = reference["motion"]["programs"][0]
+    if bad == "stale_ref":
+        reference["motion"]["programs"].append({"nativeCSharpSourceRef": "s0"})
+    elif bad == "identitySelected":
+        graph["identitySelected"] = copy.deepcopy(graph)
+        record["graphPaths"][0].append("identitySelected")
+    elif bad == "unknown_failure":
+        graph.update(coverage="unknown", unresolved={"newFailure": "captured"})
+    else:
+        reference[bad] = {"programs": [copy.deepcopy(graph)]}
+        record["graphPaths"] = [[bad, "programs", 0]]
+    assert native_csharp_source_for_llm(reference, calls) == (reference, calls)
+
+
+@pytest.mark.parametrize("bad", ["failed_graph", "removed_guard_mapped"])
+def test_conflicting_graph_or_line_evidence_keeps_whole_method_and_original_locations(bad):
+    reference, calls, record = _specialized_fixture()
+    if bad == "failed_graph":
+        reference["motion"]["programs"][0]["identitySelectionUnavailable"] = "bound_actor_unproven"
+    else:
+        variant = record["identitySpecialized"]
+        variant["locations"][1] = {"ilOffset": 3, "startLine": 1, "endLine": 1}
+        variant["sourceMap"]["specialized"] = copy.deepcopy(variant["locations"])
+    source, linked = native_csharp_source_for_llm(reference, calls)
+    assert source["nativeCSharpSource"]["records"][0]["code"] == record["code"]
+    assert linked[0]["sourceLocation"]["statement"]["locations"] == [record["locations"][0]]
