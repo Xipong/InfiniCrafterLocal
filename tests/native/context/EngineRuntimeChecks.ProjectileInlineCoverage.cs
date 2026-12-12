@@ -93,5 +93,28 @@ internal static partial class EngineRuntimeChecks
         Equal(true, selected["predicates"]!.AsArray().Count > 0, "inline effect conditions remain unevaluated source predicates");
         Equal(true, selected["dependencies"]!.AsObject().Any(pair => pair.Value?["scope"]?.GetValue<string>().Contains("address_exposed_local", StringComparison.Ordinal) == true), "scan sample array use retains address and alias boundary");
         Equal(false, reference["coverage"]!["unresolved"]!.AsArray().Any(gap => gap!.GetValue<string>().Contains("identity_window_meaningful_instruction_bound", StringComparison.Ordinal)), "supported region is no longer rejected by obsolete instruction cutoff");
+
+        static bool MissingMotion(JsonObject attack) => attack["coverage"]!["unresolved"]!.AsArray()
+            .Any(gap => gap!.GetValue<string>() == "motion_helper_outside_supported_source_shape");
+        Equal(false, MissingMotion(reference), "inline actor velocity is captured without a separate motion helper");
+        Equal(true, selected["unresolved"]!.AsArray().Any(gap => gap!.GetValue<string>().StartsWith("opaque_actor_call_side_effects:", StringComparison.Ordinal)),
+            "inline movement does not resolve opaque actor calls");
+        // Both projectiles share the same dispatcher window. Only one actor takes
+        // the branch containing a velocity component write.
+        var pulse = GeneratorClient.CaptureProjectileAttackReference(new Projectile { type = ProjectileID.CrystalPulse, aiStyle = 29 });
+        var pulse2 = GeneratorClient.CaptureProjectileAttackReference(new Projectile { type = ProjectileID.CrystalPulse2, aiStyle = 29 });
+        Equal(true, MissingMotion(pulse), "a sibling's velocity write cannot certify a return-only actor");
+        Equal(false, MissingMotion(pulse2), "captured vector component write proves inline motion source");
+        Equal(true, MissingMotion(GeneratorClient.CaptureProjectileAttackReference(new Projectile { type = ProjectileID.Flairon, aiStyle = 69 })),
+            "a disconnected dispatch cannot discharge a motion refusal");
+
+        var star = GeneratorClient.CaptureProjectileAttackReference(new Projectile { type = ProjectileID.Starfury, aiStyle = 5 });
+        Equal(true, MissingMotion(star), "using velocity to increment localAI is not a motion write");
+        var shower = GeneratorClient.CaptureProjectileAttackReference(new Projectile { type = ProjectileID.GoldenShowerFriendly, aiStyle = 12 });
+        var stores = shower["motionDispatch"]!["identitySelected"]!["observations"]!.AsArray();
+        Equal(true, stores.Any(row => row!["kind"]!.GetValue<string>() == "state_write"
+            && row["expression"]?.GetValue<string>().StartsWith("stind.r4(", StringComparison.Ordinal) == true
+            && row["requiredPredicates"]!.AsArray().Count > 0), "indirect velocity increment retains its guard");
+        Equal(false, MissingMotion(shower), "conditional write through the actor's velocity address proves inline motion source");
     }
 }

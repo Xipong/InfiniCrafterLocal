@@ -10,7 +10,7 @@ import hashlib
 import re
 from typing import Any
 
-from infini_local.pipelines.context.attack_behavior import _PROGRAM_FIELDS, _ROW_FIELDS
+from infini_local.pipelines.context.attack_behavior import _PROGRAM_FIELDS, _ROW_FIELDS, _known_identity_receipt_fields
 
 SOURCE_READING = (
     "Read-only decompiled C# source, never executable Author code or an imported behavior. "
@@ -21,7 +21,7 @@ SOURCE_READING = (
     "A whole_method record retains all its source branches; identity_specialized_method retains the producer-proven identity paths with explicit identitySpecialization limits; conditional_ast_regions retains only the "
     "producer-certified closed regions and their explicit entry/coverage limits. Source calls/hooks and "
     "enclosing flow are not evaluated. Record coverage, entry limits and unresolveds remain here; "
-    "graphCapture failures stay unknown; other limits and proof receipts remain in raw diagnostics. The view does not prove "
+    "Uncovered graphCapture failures stay unknown; raw reader limits superseded by verified source stay in diagnostics. The view does not prove "
     "effects of unshown callees/property accessors, behavior under native detours/global aliases, or "
     "caller identity preservation. sourceLocation binds requiredPredicates IDs to certified IL/source "
     "locations; unavailable mappings remain unknown, never true conditions or guaranteed spawns."
@@ -178,35 +178,92 @@ def _model_source_record(record: dict[str, Any]) -> dict[str, Any]:
                         for guard in record.get("entryGuards", [])]}
 
 
-def _compact_model_view(reference: dict[str, Any], calls: list[dict[str, Any]] | None, selected_records: dict | None = None
-                        ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
-    out, linked = copy.deepcopy(reference), copy.deepcopy(calls)
-    records = selected_records if selected_records is not None else _records(out)
-    if not records or out.get("nativeCSharpSourceReading") != SOURCE_READING:
-        return out, linked
-    ids = {identity: f"s{index}" for index, identity in enumerate(records)}
+_IL_PROJECTION_BUDGET = re.compile(
+    r"connected_source_(?:dependency_count|expression_work)_bound:[0-9]+>[0-9]+\Z")
 
-    def visit(value: Any) -> Any:
-        if known_native_csharp_program(value):
-            diagnostic = _identity_failure_capture(value.get("graphCapture", {}))
-            return {"nativeCSharpSourceRef": ids[value["nativeCSharpSourceRef"]],
+
+def _resolved_il_budget(graph: Any, record: dict[str, Any]) -> str | None:
+    """The one graph reader hit a bound; a complete independent read has the code."""
+    if (not isinstance(graph, dict)
+            or set(graph) - {"identitySelected"} != {*_CERT, "metadataToken", "coverage", "unresolved"}
+            or graph.get("coverage") != "unknown"
+            or _definition(graph) is None or _definition(graph) != _definition(record)
+            or record.get("coverage") not in {"whole_method", "identity_specialized_method"}
+            or record.get("coverage") == "identity_specialized_method" and "identitySelected" not in graph
+            or record.get("entryGuards") != [] or record.get("unresolved") != []):
+        return None
+    reason = graph["unresolved"]
+    return reason if isinstance(reason, str) and _IL_PROJECTION_BUDGET.fullmatch(reason) else None
+
+
+def _compact_model_view(reference: dict[str, Any], records: dict[str, dict[str, Any]],
+                        calls: list[dict[str, Any]] | None, bindings: dict[int, str], predicates: dict
+                        ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+    """Build the detached delivery once, skipping the graphs being replaced.
+
+    Paths, never object identity, grant replacement. Two paths may even share the
+    same Python object, and an unselected path must still retain its graph.
+    """
+    ids = {identity: f"s{index}" for index, identity in enumerate(records)}
+    by_delivery_id = {ids[identity]: record for identity, record in records.items()}
+    replacements: dict[Any, Any] = {}
+    for identity, record in records.items():
+        for path in record["graphPaths"]:
+            branch = replacements
+            for part in path[:-1]:
+                branch = branch.setdefault(part, {})
+            branch[path[-1]] = ids[identity]
+
+    def visit(value: Any, branch: dict | str | None = None) -> Any:
+        if isinstance(branch, str):
+            diagnostic = _identity_failure_capture(value, selected_key="identitySelected")
+            if _resolved_il_budget(value, by_delivery_id[branch]):
+                diagnostic.pop("coverage", None)
+                diagnostic.pop("unresolved", None)
+            return {"nativeCSharpSourceRef": branch,
                     **({"graphCapture": diagnostic} if diagnostic else {})}
         if isinstance(value, dict):
-            return {key: visit(child) for key, child in value.items() if key != "nativeCSharpSource"}
-        return [visit(child) for child in value] if isinstance(value, list) else value
+            if branch:
+                return {key: visit(child, branch.get(key)) for key, child in value.items()}
+            return {key: visit(child) for key, child in value.items()}
+        if isinstance(value, list):
+            if branch:
+                return [visit(child, branch.get(index)) for index, child in enumerate(value)]
+            return [visit(child) for child in value]
+        return value if type(value) in (str, int, float, bool, type(None)) else copy.deepcopy(value)
 
-    out = visit(out)
+    out = {key: visit(child, replacements.get(key)) for key, child in reference.items() if key != "nativeCSharpSource"}
+    if not records:
+        return out, copy.deepcopy(calls)
+    # The producer's top-level motion_source gaps echo individual failed
+    # programs. Drop the exact echo only when every matching program has the
+    # independently verified body; unrelated refusals remain visible.
+    raw_motion = reference.get("motion")
+    programs = raw_motion.get("programs") if isinstance(raw_motion, dict) else None
+    coverage = out.get("coverage")
+    if isinstance(programs, list) and isinstance(coverage, dict) and isinstance(coverage.get("unresolved"), list):
+        resolved, remaining = set(), set()
+        for index, graph in enumerate(programs):
+            if not isinstance(graph, dict) or graph.get("coverage") != "unknown":
+                continue
+            method, reason = graph.get("method"), graph.get("unresolved")
+            if not isinstance(method, str) or not isinstance(reason, str) or not _IL_PROJECTION_BUDGET.fullmatch(reason):
+                continue
+            gap = f"motion_source:{method}:{reason}"
+            identifier = replacements.get("motion", {}).get("programs", {}).get(index)
+            if isinstance(identifier, str) and _resolved_il_budget(graph, by_delivery_id[identifier]):
+                resolved.add(gap)
+            else:
+                remaining.add(gap)
+        resolved.difference_update(remaining)
+        if resolved:
+            coverage["unresolved"] = [gap for gap in coverage["unresolved"] if not isinstance(gap, str) or gap not in resolved]
+    out["nativeCSharpSourceReading"] = SOURCE_READING
     out["nativeCSharpSource"] = {"source": _MODEL_SOURCE, "version": 1, "scope": _MODEL_SCOPE,
         "unresolved": copy.deepcopy(reference["nativeCSharpSource"]["unresolved"]),
         "records": [{"id": ids[identity], **_model_source_record(record)}
                     for identity, record in records.items()]}
-    if linked is not None:
-        for call in linked:
-            call.pop("metadataToken", None)
-            location = call.get("sourceLocation")
-            if isinstance(location, dict) and location.get("sourceRecord") in ids:
-                location["sourceRecord"] = ids[location["sourceRecord"]]
-    return out, linked
+    return out, _linked_calls(calls, records, ids, bindings, predicates)
 
 
 def _integer(value: Any) -> bool:
@@ -223,13 +280,24 @@ def _certificate(value: Any) -> tuple[str, str, str] | None:
     return tuple(value[key] for key in _CERT)
 
 
+def _definition(value: Any) -> tuple | None:
+    """The producer's MethodDef key. The 24-bit row number cannot be zero."""
+    cert = _certificate(value)
+    if cert is None:
+        return None
+    token = value.get("metadataToken")
+    if type(token) is not int or not 0x06000001 <= token <= 0x06ffffff:
+        return None
+    return (*cert, token)
+
+
 def _token_matches(graph: dict[str, Any], record: dict[str, Any]) -> bool:
     # Existing captures keep their old contract. A newly supplied definition
     # token must bind exactly; never infer a missing token from a source row.
     if "metadataToken" not in graph:
         return True
-    token = graph["metadataToken"]
-    return type(token) is int and token & 0xff000000 == 0x06000000 and token & 0xffffff != 0 and token == record.get("metadataToken")
+    definition = _definition(graph)
+    return definition is not None and definition == _definition(record)
 
 
 def _records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
@@ -242,11 +310,12 @@ def _records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
     if any(not isinstance(row, dict) or set(row) != {"method", "unresolved"}
            or not all(isinstance(value, str) for value in row.values()) for row in envelope["unresolved"]):
         return None
-    result, certificates = {}, set()
+    result, certificates, overloaded = {}, {}, set()
+    identity = reference.get("identityPredicates")
     for record in envelope["records"]:
         if (not isinstance(record, dict) or not _RECORD_FIELDS <= set(record) <= _RECORD_FIELDS | {"identitySpecialized"}
                 or not isinstance(record.get("id"), str) or not record["id"] or record["id"] in result
-                or _certificate(record) is None or _certificate(record) in certificates
+                or _certificate(record) is None
                 or not _sha(record["sourceMethodSha256"]) or not _sha(record["assemblySha256"]) or not _sha(record["codeSha256"])
                 or not _integer(record["metadataToken"]) or not isinstance(record["code"], str)
                 or not record["code"].strip() or not isinstance(record["coverage"], str)
@@ -266,10 +335,13 @@ def _records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
         if any(not isinstance(path, list) or not path or any(
                 not (isinstance(part, str) and part or _integer(part)) for part in path) for path in record["graphPaths"]):
             return None
-        lines = len(record["code"].split("\n"))
+        lines = record["code"].count("\n") + 1
+        offsets = set()
         for location in record["locations"]:
-            if not isinstance(location, dict) or not _integer(location.get("ilOffset")):
+            if (not isinstance(location, dict) or not _integer(location.get("ilOffset"))
+                    or location["ilOffset"] in offsets):
                 return None
+            offsets.add(location["ilOffset"])
             if set(location) == {"ilOffset", "unresolved"}:
                 if location["unresolved"] != "decompiler_source_location_unavailable":
                     return None
@@ -292,8 +364,30 @@ def _records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
                 or type(window["literal"]) is not int or not _integer(window["guardOffset"])
                 for window in record["coveredWindows"]):
             return None
+        if record["coverage"] == "conditional_ast_regions":
+            if (not _identity(identity) or not record["coveredWindows"]
+                    or any(guard["literal"] != identity[guard["field"].removeprefix("Terraria.")] for guard in guards)
+                    or any(window["literal"] != identity["Projectile." + window["field"]] for window in record["coveredWindows"])):
+                return None
+        elif guards or record["coveredWindows"]:
+            return None
+        # Identical IL and method names need not mean identical definitions.
+        # Old captures lacking graph tokens remain readable only if unique.
+        cert = _certificate(record)
+        tokens = certificates.setdefault(cert, set())
+        if record["metadataToken"] in tokens:
+            return None
+        if tokens:
+            overloaded.add(cert)
+        tokens.add(record["metadataToken"])
         result[record["id"]] = record
-        certificates.add(_certificate(record))
+    if overloaded:
+        for record in result.values():
+            if _certificate(record) in overloaded:
+                definition = _definition(record)
+                if definition is None or any((found := _at_path(reference, path)) is None
+                        or _definition(found[2]) != definition for path in record["graphPaths"]):
+                    return None
     return result
 
 
@@ -320,6 +414,12 @@ def _known_row(row: Any) -> bool:
 def _known_graph(program: Any) -> bool:
     if not isinstance(program, dict) or not set(program) <= _CAPTURE_FIELDS or _certificate(program) is None:
         return False
+    if "coverage" in program and not isinstance(program["coverage"], str):
+        return False
+    if "unresolved" in program:
+        gaps = program["unresolved"]
+        if not isinstance(gaps, str) and not (isinstance(gaps, list) and all(isinstance(gap, str) for gap in gaps)):
+            return False
     if "identitySelectionUnavailable" in program and (
             not isinstance(program["identitySelectionUnavailable"], str) or not program["identitySelectionUnavailable"]):
         return False
@@ -340,11 +440,14 @@ def _known_graph(program: Any) -> bool:
         rows = [*program["observations"], *program["dependencies"].values(), *program["predicates"]]
         if any(not _known_row(row) for row in rows):
             return False
+    elif "coverage" not in program:
+        return False  # A certificate alone isn't a producer graph.
     if program.get("predicateSources"):
         return False  # A separate callee graph requires its own explicit replacement.
     selected = program.get("identitySelected")
-    return selected is None or (_known_graph(selected) and _certificate(selected) == _certificate(program)
-                                and selected.get("metadataToken") == program.get("metadataToken"))
+    return "identitySelected" not in program or (
+        _known_graph(selected) and _certificate(selected) == _certificate(program)
+        and ("metadataToken" in selected) == ("metadataToken" in program) and _token_matches(selected, program))
 
 
 def _at_path(reference: dict[str, Any], path: list[str | int]) -> tuple[Any, str | int, Any] | None:
@@ -369,15 +472,7 @@ def _windows(program: dict[str, Any]) -> list[dict[str, Any]]:
     return [*program.get("identityWindows", []), *(_windows(selected) if isinstance(selected, dict) else [])]
 
 
-def _capture_metadata(program: dict[str, Any]) -> dict[str, Any]:
-    result = {key: copy.deepcopy(value) for key, value in program.items()
-              if key not in {*_CERT, "metadataToken", "observations", "dependencies", "predicates", "symbols", "identitySelected"}}
-    if isinstance(program.get("identitySelected"), dict):
-        result["selectedCapture"] = _capture_metadata(program["identitySelected"])
-    return result
-
-
-def _identity_failure_capture(capture: dict[str, Any]) -> dict[str, Any]:
+def _identity_failure_capture(capture: dict[str, Any], *, selected_key: str = "selectedCapture") -> dict[str, Any]:
     """Keep source-analysis failures at the graph that reported them.
 
     This is capture diagnostics, not an identity proof or a callee-effect fact.
@@ -391,8 +486,8 @@ def _identity_failure_capture(capture: dict[str, Any]) -> dict[str, Any]:
     failure = capture.get("identitySelectionUnavailable")
     if isinstance(failure, str) and failure:
         result["identitySelectionUnavailable"] = failure
-    if isinstance(capture.get("selectedCapture"), dict):
-        selected = _identity_failure_capture(capture["selectedCapture"])
+    if isinstance(capture.get(selected_key), dict):
+        selected = _identity_failure_capture(capture[selected_key], selected_key=selected_key)
         if selected:
             result["selectedCapture"] = selected
     return result
@@ -458,11 +553,24 @@ def known_native_csharp_context(reference: dict[str, Any]) -> bool:
 
 
 def has_native_csharp_reference(value: Any) -> bool:
-    if known_native_csharp_program(value):
-        return True
-    if isinstance(value, dict):
-        return any(has_native_csharp_reference(child) for child in value.values())
-    return isinstance(value, list) and any(has_native_csharp_reference(child) for child in value)
+    if not isinstance(value, (dict, list)):
+        return False
+    pending = [value]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        identity = id(node)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if isinstance(node, dict):
+            if "nativeCSharpSourceRef" in node and known_native_csharp_program(node):
+                return True
+            children = node.values()
+        else:
+            children = node
+        pending.extend(child for child in children if isinstance(child, (dict, list)))
+    return False
 
 
 def prune_native_csharp_records(reference: dict[str, Any]) -> dict[str, Any]:
@@ -513,31 +621,31 @@ def prune_native_csharp_records(reference: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _linked_calls(calls: list[dict[str, Any]] | None, records: dict[str, dict[str, Any]], predicates: dict
-                  ) -> list[dict[str, Any]] | None:
+def _linked_calls(calls: list[dict[str, Any]] | None, records: dict[str, dict[str, Any]],
+                  ids: dict[str, str], bindings: dict[int, str], predicates: dict) -> list[dict[str, Any]] | None:
     out = copy.deepcopy(calls)
-    if out is None:
-        return None
-    by_cert = {_certificate(record): record for record in records.values()}
-    for call in out:
-        record = by_cert.get(_certificate(call))
-        if record is None:
+    if not out:
+        return out
+    # Build once per selected definition, not per statement or predicate.
+    lines = {identity: {row["ilOffset"]: row for row in records[identity]["locations"] if "startLine" in row}
+             for identity in records.keys() & bindings.values()}
+    for index, call in enumerate(out):
+        call.pop("metadataToken", None)
+        identity = bindings.get(index)
+        if identity not in records:
             continue
 
-        def location(offset: int | None) -> dict[str, Any]:
-            matches = [copy.deepcopy(row) for row in record["locations"]
-                       if row["ilOffset"] == offset and "startLine" in row]
-            return {"mapping": "source_lines" if matches else "unavailable", "ilOffset": offset,
-                    **({"locations": matches} if matches else {})}
+        def location(offset: int) -> dict[str, Any]:
+            row = lines[identity].get(offset)
+            return {"mapping": "source_lines" if row else "unavailable", "ilOffset": offset,
+                    **({"locations": [copy.deepcopy(row)]} if row else {})}
 
-        call["sourceLocation"] = {"sourceRecord": record["id"], "statement": location(call["at"]),
+        call["sourceLocation"] = {"sourceRecord": ids[identity], "statement": location(call["at"]),
             "predicates": [{"id": guard, "sourceSites": [location(offset) for offset in
-                dict.fromkeys(predicates.get((_certificate(call), guard), []))],
-                "mapping": "raw_predicate_sites" if predicates.get((_certificate(call), guard)) else "unavailable"}
+                dict.fromkeys(predicates.get((identity, guard), []))],
+                "mapping": "raw_predicate_sites" if predicates.get((identity, guard)) else "unavailable"}
                 for guard in call["requiredPredicates"]]}
     return out
-
-
 
 
 _IDENTITY_SCOPE = "Source-only identity specialization; unknown runtime conditions retain all paths. Direct target identity writes/address escapes and uncertified target-passing calls before a read prevent selection. Native detours and hidden global effects remain outside capture coverage."
@@ -552,6 +660,20 @@ def _identity(value: Any) -> bool:
     return isinstance(value, dict) and set(value) == {"Projectile.type", "Projectile.aiStyle"} and all(type(v) is int for v in value.values())
 
 
+def _edge_index(edges: Any) -> dict[int, dict] | None:
+    """Each conditional IL site has one selected successor, never two."""
+    if not isinstance(edges, list):
+        return None
+    result = {}
+    for edge in edges:
+        if (not isinstance(edge, dict) or set(edge) != {"at", "block", "op", "successor"}
+                or any(not _integer(edge[key]) for key in ("at", "block", "successor"))
+                or not isinstance(edge["op"], str) or not edge["op"] or edge["at"] in result):
+            return None
+        result[edge["at"]] = edge
+    return result
+
+
 def _specialized_record(reference: dict[str, Any], record: dict[str, Any]) -> dict[str, Any] | None:
     """Admit only the producer's versioned proof bound to the original capture."""
     view = record.get("identitySpecialized")
@@ -561,6 +683,7 @@ def _specialized_record(reference: dict[str, Any], record: dict[str, Any]) -> di
     if (not isinstance(proof, dict) or set(proof) != {"version", "source", "originalCodeSha256", "identityPredicates", "scope", "selectedEdges", "removedGuards"}
             or type(proof["version"]) is not int or proof["version"] != 1 or proof["source"] != "certified_receiver_identity_ast"
             or proof["originalCodeSha256"] != record["codeSha256"] or not _identity(proof["identityPredicates"])
+            or not _identity(reference.get("identityPredicates"))
             or proof["identityPredicates"] != reference.get("identityPredicates") or proof["scope"] not in _IDENTITY_SCOPES
             or view["coverage"] != "identity_specialized_method" or record["coverage"] != "whole_method"
             or not isinstance(view["code"], str) or not view["code"].strip()
@@ -569,42 +692,55 @@ def _specialized_record(reference: dict[str, Any], record: dict[str, Any]) -> di
     identity = proof["identityPredicates"]
     if view["id"] != f'csharp-specialized:{record["id"]}:{view["codeSha256"]}:{identity["Projectile.type"]}:{identity["Projectile.aiStyle"]}':
         return None
-    edges = proof["selectedEdges"]
-    if (not isinstance(edges, list) or not edges or any(not isinstance(e, dict) or set(e) != {"at", "block", "op", "successor"}
-            or any(not _integer(e[k]) for k in ("at", "block", "successor")) or not isinstance(e["op"], str) for e in edges)
-            or not isinstance(proof["removedGuards"], list) or not proof["removedGuards"]
-            or any(not _integer(at) or at not in {e["at"] for e in edges} for at in proof["removedGuards"])):
+    edges = _edge_index(proof["selectedEdges"])
+    removed = proof["removedGuards"]
+    if (not edges or not isinstance(removed, list) or not removed
+            or any(not _integer(at) or at not in edges for at in removed)):
         return None
-    matched_receipt = False
+    witnessed = set()
     for path in record["graphPaths"]:
         found = _at_path(reference, path)
         graph = found[2] if found else {}
         if _certificate(graph) != _certificate(record) or not _token_matches(graph, record):
             return None
         selected = graph.get("identitySelected", graph)
-        receipt = selected.get("identitySelection") if isinstance(selected, dict) else None
-        if isinstance(selected, dict) and "identitySelection" not in selected:
-            continue
-        if (not isinstance(receipt, dict) or receipt.get("source") != "certified_receiver_identity_cfg"
-                or type(receipt.get("version")) is not int or receipt["version"] != 1
-                or any(receipt.get(k) != proof[k] for k in ("identityPredicates", "scope"))
-                or not isinstance(receipt.get("selectedEdges"), list)
-                or any(edge not in edges for edge in receipt["selectedEdges"])):
+        if ("identitySelectionUnavailable" in graph or not isinstance(selected, dict)
+                or "identitySelectionUnavailable" in selected
+                or _certificate(selected) != _certificate(record)
+                or ("metadataToken" in selected) != ("metadataToken" in graph)
+                or not _token_matches(selected, record)):
             return None
-        matched_receipt = True
-    if not matched_receipt:
+        if "identitySelection" not in selected:
+            continue  # Companion effect slices may share the root's proof.
+        receipt = selected["identitySelection"]
+        if (not _known_identity_receipt_fields(receipt) or receipt["source"] != "certified_receiver_identity_cfg"
+                or type(receipt["version"]) is not int or receipt["version"] != 1
+                or not _identity(receipt["identityPredicates"])
+                or any(receipt[key] != proof[key] for key in ("identityPredicates", "scope"))):
+            return None
+        selected_edges = _edge_index(receipt["selectedEdges"])
+        if selected_edges is None or any(edges.get(at) != edge for at, edge in selected_edges.items()):
+            return None
+        witnessed.update(selected_edges)
+    # A graph can be a slice; the union must nevertheless witness every
+    # removed guard. An empty or unrelated receipt cannot authorize pruning.
+    if not witnessed.issuperset(removed):
         return None
     locations = view["locations"]
     if not isinstance(locations, list) or len(locations) != len(record["locations"]):
         return None
+    lines = view["code"].count("\n") + 1
+    removed_offsets = set(removed)
     for old, row in zip(record["locations"], locations):
-        if not isinstance(row, dict) or row.get("ilOffset") != old["ilOffset"]:
+        if not isinstance(row, dict) or not _integer(row.get("ilOffset")) or row["ilOffset"] != old["ilOffset"]:
+            return None
+        if row["ilOffset"] in removed_offsets and row.get("unresolved") != "excluded_by_identity_proof":
             return None
         if set(row) == {"ilOffset", "unresolved"}:
-            if row["unresolved"] not in {"decompiler_source_location_unavailable", "excluded_by_identity_proof"}:
+            if row["unresolved"] not in ("decompiler_source_location_unavailable", "excluded_by_identity_proof"):
                 return None
         elif (set(row) != {"ilOffset", "startLine", "endLine"} or not _integer(row["startLine"])
-              or not _integer(row["endLine"]) or not 1 <= row["startLine"] <= row["endLine"] <= len(view["code"].split("\n"))):
+              or not _integer(row["endLine"]) or not 1 <= row["startLine"] <= row["endLine"] <= lines):
             return None
     if view["sourceMap"] != {"kind": "il_source_locations_v1", "original": record["locations"], "specialized": locations}:
         return None

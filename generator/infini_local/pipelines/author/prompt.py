@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import math
+from functools import cache
 from typing import Any, Mapping, Sequence
 
 from infini_local.core.item_identity_tools import item_field
+import infini_local.core.runtime_authoring.capability_registry as _registry
 from infini_local.core.runtime_authoring.capability_registry import (
     BINDING_ACTION_REGISTRY,
     CAPABILITY_REGISTRY,
@@ -146,22 +148,13 @@ def _source_unit_readings(instances: Sequence[tuple[int, str, Mapping[str, Any],
     return readings
 
 
-def source_wire_units_for_llm(
-    parent_packets: Sequence[Mapping[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Registry reading aid, optionally limited to exact present parent paths.
+_DEFAULT_CAPABILITY_REGISTRY = CAPABILITY_REGISTRY
 
-    Final paths supply the scope; a bare legacy leaf name cannot establish its
-    units. Boolean projections are excluded; alternative paths explain units, not original Author choices.
-    """
+
+def _build_source_unit_registry():
+    """Plan fixed wire-unit scopes once, independently of captured parents."""
     scopes: dict[tuple[str, str, tuple[tuple[str, Any], ...]], dict[str, list[str]]] = {}
     source_specs: dict[tuple[str, str, tuple[tuple[str, Any], ...]], dict[str, Any]] = {}
-    if parent_packets is not None:
-        # Match the stage-visible source representation. Native numeric facts
-        # already expressed as explicit value/unit objects need no wire math;
-        # accepted generated-parent wire remains unchanged by this projection.
-        parent_packets = [{**packet, "raw": parent_stat_context(dict(packet.get("raw") or {}))}
-                          for packet in parent_packets]
 
     def leaves(spec: Any, path: str, conditions: tuple[tuple[str, Any], ...] = ()):
         conditions = (*conditions, *spec.wire_literals.items())
@@ -173,11 +166,6 @@ def source_wire_units_for_llm(
                 yield from leaves(child, f"{path}.{name}", conditions)
         elif spec.kind in {"integer", "number"}:
             yield path, spec, conditions
-
-    def has_field(container: Mapping[str, Any], field_path: str, *, numeric: bool = False) -> bool:
-        parent, _, leaf = field_path.rpartition(".")
-        owners = _source_path_objects(container, parent) if parent else [container]
-        return any(leaf in owner and (not numeric or type(owner[leaf]) in {int, float}) for owner in owners)
 
     for capability in CAPABILITY_REGISTRY.values():
         numeric = [leaf for name, parameter in capability.params.items() for leaf in leaves(parameter, name)]
@@ -214,6 +202,37 @@ def source_wire_units_for_llm(
                         entry[0] = " | ".join(sorted(set(previous[0].split(" | ")) | {author_path}))
                     fields[field_path] = entry
                     source_specs.setdefault((source, capability.name, condition), {})[field_path] = spec
+    return scopes, source_specs
+
+
+_default_source_unit_registry = cache(_build_source_unit_registry)
+
+
+def source_wire_units_for_llm(
+    parent_packets: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Registry reading aid, optionally limited to exact present parent paths.
+
+    Final paths supply the scope; a bare legacy leaf name cannot establish its
+    units. Boolean projections are excluded; alternative paths explain units, not original Author choices.
+    """
+    scopes, source_specs = (_default_source_unit_registry() if CAPABILITY_REGISTRY is _DEFAULT_CAPABILITY_REGISTRY
+                            else _build_source_unit_registry())
+    if parent_packets is not None:
+        # Only raw.item and raw.generatedParent can be units owners. Do not
+        # project projectile graphs a second time just to look for item fields.
+        parent_packets = [
+            {"raw": ({**raw, "item": parent_stat_context({"item": raw["item"]})["item"]}
+                     if "generatedParent" not in raw and isinstance(raw.get("item"), dict) else raw)}
+            for packet in parent_packets
+            for raw in (dict(packet.get("raw") or {}),)
+        ]
+
+    def has_field(container: Mapping[str, Any], field_path: str, *, numeric: bool = False) -> bool:
+        parent, _, leaf = field_path.rpartition(".")
+        owners = _source_path_objects(container, parent) if parent else [container]
+        return any(leaf in owner and (not numeric or type(owner[leaf]) in {int, float}) for owner in owners)
+
     scope_rows = []
     for (source, fn, condition), fields in scopes.items():
         instances = []
@@ -228,7 +247,7 @@ def source_wire_units_for_llm(
                       if any(has_field(row, name, numeric=source == "raw.item") for _, _, row, _ in instances)}
         if fields:
             readings = _source_unit_readings(instances, fields, source_specs[(source, fn, condition)])
-            scope_rows.append({"source": source, "fn": fn, **({"when": dict(condition)} if condition else {}), "fields": fields,
+            scope_rows.append({"source": source, "fn": fn, **({"when": dict(condition)} if condition else {}), "fields": {name: list(reading) for name, reading in fields.items()},
                                **({"readings": readings} if readings else {})})
     return {
         "readingRule": (
@@ -412,48 +431,77 @@ def realization_execution_truth_for_llm() -> dict[str, str]:
     }
 
 
-def build_llm_author_payload(a: dict[str, Any], b: dict[str, Any], key: str) -> dict[str, Any]:
+_DEFAULT_SOURCE_INTERPRETATION = source_interpretation_for_llm
+
+
+def _build_author_instruction_text() -> str:
+    """Canonical builder-owned instructions, independent of parents and transport."""
+    return json.dumps({
+        "priorityHeader": planner_priority_header_for_llm(),
+        "runtimeProgramInvariants": runtime_program_invariants_for_llm(),
+        "runtimeCapabilityContract": engine_runtime_capability_contract_for_llm(),
+        "requiredJsonShape": author_item_prompt_shape_card(),
+    }, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+_default_author_instruction_text = cache(_build_author_instruction_text)
+
+
+def author_instruction_text() -> str:
+    # Only the canonical immutable registry has a process-wide snapshot.
+    # Alternate contract owners (including fixture registries) need a fresh view.
+    if (CAPABILITY_REGISTRY is _DEFAULT_CAPABILITY_REGISTRY
+            and _registry.CAPABILITY_REGISTRY is _DEFAULT_CAPABILITY_REGISTRY
+            and source_interpretation_for_llm is _DEFAULT_SOURCE_INTERPRETATION):
+        return _default_author_instruction_text()
+    return _build_author_instruction_text()
+
+
+def build_llm_author_case(a: dict[str, Any], b: dict[str, Any], key: str) -> dict[str, Any]:
     corridor = _balance_corridor(a, b)
     attack_source_memo: dict[str, Any] = {}
     parents = {
         "A": {"packet": raw_parent_card_for_llm(a, attack_source_memo=attack_source_memo)},
         "B": {"packet": raw_parent_card_for_llm(b, attack_source_memo=attack_source_memo)},
     }
-    context = parent_context_for_stage(parents, stage="author")
-    compact_context = compact_author_parent_context(context)
     from infini_local.pipelines.context.whole_method_author import prepare_whole_method_author
-    prepared_a, choice_a = prepare_whole_method_author(a)
-    prepared_b, choice_b = prepare_whole_method_author(b)
+    prepared_a, choice_a = prepare_whole_method_author(a, borrow_unchanged=True)
+    prepared_b, choice_b = prepare_whole_method_author(b, borrow_unchanged=True)
+    # Presentation of expression trees must not choose a different source
+    # authority when both a strict whole method and a scoped view are available.
+    compare_sources = bool(choice_a or choice_b)
+    if not compare_sources:
+        attack_source_memo.clear()
+    compact_context = compact_author_parent_context(
+        parent_context_for_stage(parents, stage="author", graph_expressions=not compare_sources), owned=True)
     if choice_a or choice_b:
         alternatives = {
             "A": {"packet": raw_parent_card_for_llm(prepared_a, attack_source_memo=attack_source_memo)} if choice_a else parents["A"],
             "B": {"packet": raw_parent_card_for_llm(prepared_b, attack_source_memo=attack_source_memo)} if choice_b else parents["B"],
         }
+        attack_source_memo.clear()
         try:
-            candidate = parent_context_for_stage(alternatives, stage="author", whole_sources={"A": choice_a, "B": choice_b})
+            candidate = parent_context_for_stage(
+                alternatives, stage="author", whole_sources={"A": choice_a, "B": choice_b}, graph_expressions=False)
         except ValueError:
             candidate = None
         # Compare the actual shared view, including restored conditional child
         # profiles, not just an optimistic subtraction of method body sizes.
         encode = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         if candidate is not None:
-            compact_candidate = compact_author_parent_context(candidate)
+            compact_candidate = compact_author_parent_context(candidate, owned=True)
             if len(encode(compact_candidate)) < len(encode(compact_context)):
                 compact_context = compact_candidate
-    payload = {
-        "priorityHeader": planner_priority_header_for_llm(),
-        "runtimeProgramInvariants": runtime_program_invariants_for_llm(),
-        "runtimeCapabilityContract": engine_runtime_capability_contract_for_llm(),
-        "requiredJsonShape": author_item_prompt_shape_card(),
-        # Recipe-specific values stay last. JSON object order is not semantic,
-        # but this preserves a large exact request prefix without hiding or
-        # removing any Author capability.
+    return {
         "recipeKey": key,
         **compact_context,
         "balanceCorridor": corridor,
         "sourceWireUnits": source_wire_units_for_llm([row["packet"] for row in parents.values()]),
     }
-    return payload
+
+
+def build_llm_author_payload(a: dict[str, Any], b: dict[str, Any], key: str) -> dict[str, Any]:
+    return {**json.loads(author_instruction_text()), **build_llm_author_case(a, b, key)}
 
 
 def planner_prompt_usability_report(a: dict[str, Any], b: dict[str, Any], key: str) -> dict[str, Any]:

@@ -299,6 +299,18 @@ internal static partial class EngineRuntimeChecks
             player=p; var field=typeof(Player).GetField("modPlayers",RootPrivate)!; oldPlayers=field.GetValue(p);
             try {
             var probe=new RootCombatProbePlayer(); typeof(ModType<Player>).GetProperty("Entity",RootPrivate)!.SetValue(probe,p); field.SetValue(p,new ModPlayer[]{probe});
+            // Current tML runs placement preview during ItemCheck even for
+            // these combat items. Normal loader startup creates this empty
+            // hook roster; the headless fixture has no global tile mods.
+            var placementHooks = typeof(TileLoader).GetField("HookOverridePlacementTile", RootPrivate);
+            if (placementHooks is not null && placementHooks.GetValue(null) is null)
+            {
+                var hookElement = placementHooks.FieldType.GetElementType();
+                if (hookElement is null || !typeof(Delegate).IsAssignableFrom(hookElement))
+                    throw new InvalidOperationException("Unsupported native placement hook roster");
+                saved.Add((placementHooks, null));
+                placementHooks.SetValue(null, Array.CreateInstance(hookElement, 0));
+            }
             var template=new RootCombatProbeGlobal(); _rootCombatGlobalInstance=new RootCombatProbeGlobal();
             foreach(var global in new[]{template,_rootCombatGlobalInstance}) typeof(GlobalType<GlobalItem>).GetProperty("PerEntityIndex",RootPrivate)!.SetValue(global,(short)0);
             foreach(string name in new[]{"HookModifyWeaponDamage","HookModifyWeaponKnockback","HookModifyShootStats"}) {

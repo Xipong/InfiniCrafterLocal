@@ -42,3 +42,17 @@ def test_literal_inventory_seed_drop_flag_is_source_context_not_implicit_child_b
     assert request_dossier(request)["parents"]["A"]["packet"]["raw"]["item"]["dropSeedsIfInInventory"] is enabled
     assert parent == before
     assert "dropSeedsIfInInventory" not in raw_parent_card_for_llm({"name": "Blowpipe"})["raw"]["item"]
+
+
+def test_early_native_projectile_alias_keeps_typed_facts_and_provenance():
+    from infini_local.pipelines.context.parents import identical_projectile_alias
+
+    direct = {"type": 4, "source": "observed direct", "attackReference": {"evidence": [0, -0.0]}}
+    duplicate = {**direct, "source": "observed effective"}
+    assert identical_projectile_alias(duplicate, "directProjectile", direct, direct) == {
+        "sameAs": "raw.directProjectile", "source": "observed effective",
+    }
+    for evidence in ([False, -0.0], [0, 0.0], (0, -0.0)):
+        assert identical_projectile_alias(
+            {**duplicate, "attackReference": {"evidence": evidence}}, "directProjectile", direct, direct,
+        ) is None

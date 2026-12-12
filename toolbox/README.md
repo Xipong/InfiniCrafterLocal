@@ -71,6 +71,22 @@ Capture показывает **raw Prepare**, не готовый запрос A
 Provider и gameplay остаются `notRun`. Native зависимости должны уже существовать;
 переданный executable выполняется с правами пользователя, это не sandbox.
 
+### Проверка Live40 при ограничении памяти
+
+Ограничение только для отдельного процесса стенда, не для tModLoader:
+
+```bash
+env DOTNET_GCHeapHardLimit=14000000 DOTNET_GCConserveMemory=9 \
+  python -m toolbox live40 --offline --native-executable /path/EngineRuntimeChecks.dll --output /path/new-bounded-capture
+```
+
+`14000000` задаёт 320 МиБ в шестнадцатеричном формате. Это лимит кучи GC,
+не лимит RSS: код, нативные выделения и разделяемые страницы тоже занимают память.
+Для A/B измеряйте пик RSS дочернего процесса и сумму `cases[].elapsedMs`, а
+корректность проверяйте по завершённому `report.json` и совпадению SHA-256 всех
+40 пакетов с обычным прогоном той же сборки. Более жёсткий лимит может прервать
+прогон с OOM; неполный результат нельзя считать экономией памяти.
+
 ## Стенд предметов рядом с Live10
 
 `workbench` — тонкий вход в существующий `tools/workbench/workbench.py`,

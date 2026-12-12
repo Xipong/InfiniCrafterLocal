@@ -123,13 +123,15 @@ internal static partial class EngineRuntimeChecks
         var literal = typeof(CSharpSourceFixture).GetMethod(nameof(CSharpSourceFixture.LiteralSource))!;
         using var second = (IDisposable)SourcePerformanceCreate("NativeCSharpDocument", literal, module, CancellationToken.None);
         Equal(true, ReferenceEquals(shared, CSharpFixtureMember(module, "typeSystem")), "documents share one type system");
-        Equal(true, ReferenceEquals(shared, CSharpFixtureMember(CSharpFixtureMember(document, "Decompiler"), "TypeSystem"))
-            && ReferenceEquals(shared, CSharpFixtureMember(CSharpFixtureMember(second, "Decompiler"), "TypeSystem")),
-            "both actual decompilers borrow the shared type system");
-        Equal(false, ReferenceEquals(CSharpFixtureMember(document, "Decompiler"), CSharpFixtureMember(second, "Decompiler")),
-            "mutable transforms remain document-local");
         var literalTree = (SyntaxTree)CSharpFixtureMember(second, "Tree");
-        Equal((string)CSharpFixtureMember(SourcePerformanceRender(literalTree, true), "Code"),
+        var legacyLiteral = SourcePerformanceRender(legacy.Decompile((MethodDefinitionHandle)MetadataTokens.Handle(literal.MetadataToken)), true);
+        var literalRendered = SourcePerformanceRender(literalTree, true);
+        Equal((string)CSharpFixtureMember(legacyLiteral, "Code"), (string)CSharpFixtureMember(literalRendered, "Code"),
+            "independent second document preserves the isolated decompiler's code");
+        Equal(true, ((Array)CSharpFixtureMember(legacyLiteral, "Locations")).Cast<object>().SequenceEqual(
+            ((Array)CSharpFixtureMember(literalRendered, "Locations")).Cast<object>()),
+            "independent second document preserves the isolated decompiler's locations");
+        Equal((string)CSharpFixtureMember(literalRendered, "Code"),
             (string)CSharpFixtureMember(SourcePerformanceRender(literalTree, false), "Code"), "code-only rendering preserves escaped CRLF literals");
         CSharpSourceRefuses(() => SourcePerformanceCreate("NativeCSharpDocument", literal, module, cancelled.Token), "canceled");
         Equal(true, ReferenceEquals(shared, CSharpFixtureMember(module, "typeSystem")), "cancelled document cannot retire shared state");

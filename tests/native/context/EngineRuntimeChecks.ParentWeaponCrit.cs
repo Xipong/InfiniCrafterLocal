@@ -130,6 +130,16 @@ internal static partial class EngineRuntimeChecks
             string declaringType = owner == "item" ? nameof(CritSourceItemBase) : owner == "global" ? nameof(CritSourceGlobal) : nameof(CritSourcePlayer);
             Equal(true, graph["members"]![node["method"]!.GetValue<int>()]!["name"]!.GetValue<string>().Contains(declaringType + ".ModifyWeaponCrit("), "exact inherited or declared hook selected");
             Equal(true, node["sha256"] is JsonValue, "hook retains native IL certificate");
+            static bool MissingOverride(JsonObject graph) => graph["unresolved"]!.AsArray().Any(
+                gap => gap!.GetValue<string>().StartsWith("no_parent_mod_override_observed;", StringComparison.Ordinal));
+            Equal(false, MissingOverride(graph), "an admitted crit hook cannot be described as an unobserved override");
+            if (owner == "global")
+            {
+                var other = new Item { type = ItemID.StoneBlock, stack = 1, createTile = -1, createWall = -1 };
+                typeof(Item).GetField("_globals", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(other, Array.Empty<GlobalItem>());
+                Equal(true, MissingOverride(GeneratorClient.CaptureParentSourceGraph(other)),
+                    "without a matching global or player hook the absent source is still explicit");
+            }
             Equal(true, node["values"] is JsonObject values && values.Count > 0, "crit values and branches retained");
             string source = graph.ToJsonString();
             Equal(true, source.Contains(owner == "player" ? "Terraria.Player.statLife" : "Terraria.Entity.wet", StringComparison.Ordinal), "runtime guard stays source evidence");
@@ -137,7 +147,9 @@ internal static partial class EngineRuntimeChecks
                 .SelectMany(row => row["values"]!.AsObject().Select(value => value.Value!.AsArray()))
                 .Any(value => value[0]!.GetValue<string>() == "ldc.r4" && value[1]!.ToJsonString() == "23"),
                 "literal float hook delta remains separate source");
-            Equal("partial_source_graph", graph["completeness"]!.GetValue<string>(), "bounded source retains partial coverage qualification");
+            bool omitted = graph["nodes"]!.AsArray().Any(n => n!["omittedStatementCount"] is not null);
+            Equal(omitted ? "partial_source_graph" : "bounded_source_graph; runtime_dispatch_unknown",
+                graph["completeness"]!.GetValue<string>(), "only genuine omissions limit this source; dispatch is never proven");
             Equal(true, graph["scope"]!.GetValue<string>().Contains("live predicates are never evaluated", StringComparison.Ordinal), "scope never claims the guarded bonus is active");
             if (owner != "item")
             {

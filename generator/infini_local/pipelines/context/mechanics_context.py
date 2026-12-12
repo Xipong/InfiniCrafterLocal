@@ -12,12 +12,12 @@ import json
 import re
 from typing import Any
 
-from infini_local.pipelines.context.author_mechanics_policy import POLICY
+from infini_local.pipelines.context.author_mechanics_policy import POLICY, _pruning_allowed, _unique_methods, _same_actor
 from infini_local.pipelines.context.author_source_notation import _source_sites
 from infini_local.pipelines.context.mechanics_expression import MechanicsRenderer
 from infini_local.pipelines.context.native_references import known_projectile_references
 from infini_local.pipelines.context.attack_tables import pack_attack_tables, unpack_attack_tables
-from infini_local.pipelines.context.csharp_source_view import _REFERENCE_FIELDS
+from infini_local.pipelines.context.csharp_source_view import SOURCE_READING, _REFERENCE_FIELDS, _certificate, _definition
 from infini_local.pipelines.context.mechanics_selection import _gameplay_identity_program, _identity_unresolved
 
 _ROOTS = ("nativeShootReference", "nativeContactHitStatusReference", "nativeEquipmentReference",
@@ -179,7 +179,9 @@ def _source(profile: dict[str, Any]) -> dict[str, Any] | None:
             and type(value["identity"].get("type")) is int
             and type(profile.get("type")) is int
             and value["identity"]["type"] == profile["type"]
-            and ("aiStyle" not in profile or value["identity"].get("aiStyle") == profile["aiStyle"])
+            and ("aiStyle" not in profile or type(profile["aiStyle"]) is int
+                 and type(value["identity"].get("aiStyle")) is int
+                 and value["identity"]["aiStyle"] == profile["aiStyle"])
             and isinstance(value.get("unresolved"), list)
             and isinstance(value.get("records"), list)
             and all(isinstance(row, dict) and isinstance(row.get("code"), str)
@@ -253,6 +255,42 @@ def _compact_raw_source_coordinates(location: Any, call: dict[str, Any], source_
             "coordinatesOmitted": "strict_source_coordinates_retained_in_raw_capture"}
 
 
+def _child_exclusion(calls: Any, indices: Any, child_type: Any, methods: dict) -> str | None:
+    """Every indexed site needs its own exact producer proof, never a line range."""
+    if (not methods or type(child_type) is not int or not isinstance(calls, list)
+            or not isinstance(indices, list) or not indices):
+        return None
+    reason = "all_indexed_calls_in_identity_excluded_arms"
+    for index in indices:
+        if type(index) is not int or not 0 <= index < len(calls) or not isinstance(calls[index], dict):
+            return None
+        call = calls[index]
+        if "projectileTypes" in call or "metadataToken" in call:
+            types = call.get("projectileTypes")
+            if not isinstance(types, list) or any(type(t) is not int for t in types) or child_type not in types:
+                return None
+        key = _definition(call) if "metadataToken" in call else _certificate(call)
+        record = methods.get(key)
+        at = call.get("at")
+        if record is None or type(at) is not int or at < 0:
+            return None
+        if at in record.get("excludedCallOffsets", []):
+            continue
+        candidates = [row for row in _rows(record.get("spawnTypeCandidates")) if row.get("at") == at]
+        if len(candidates) != 1:
+            return None
+        row = candidates[0]
+        values = row.get("projectileTypes")
+        if (type(row.get("at")) is not int or row.get("scope") not in (
+                "all_surviving_local_writes_are_integer_literals; conservative_union_not_execution",
+                "reaching_literal_local_stores; conservative_control_flow_union_not_execution")
+                or not isinstance(values, list) or not values or any(type(value) is not int for value in values)
+                or child_type in values):
+            return None
+        reason = "all_indexed_calls_exclude_child_type_under_identity_assumption"
+    return reason
+
+
 def mechanics_context(raw: dict[str, Any]) -> dict[str, Any] | None:
     """Build one self-contained view, leaving the original packet untouched."""
     if "generatedParent" in raw:
@@ -284,7 +322,7 @@ def mechanics_context(raw: dict[str, Any]) -> dict[str, Any] | None:
     strict_selections: list[dict[str, Any]] = []
     profiles: list[dict[str, Any]] = []
     omitted: list[dict[str, Any]] = []
-    seen_code: dict[str, dict[str, Any]] = {}
+    seen_code: dict[str, int] = {}
     seen_slices: dict[str, dict[str, Any]] = {}
 
     def retain_source(path: str, value: Any) -> None:
@@ -314,37 +352,12 @@ def mechanics_context(raw: dict[str, Any]) -> dict[str, Any] | None:
             row["sourceFields"] = extra
         key = json.dumps(row, ensure_ascii=False, sort_keys=True)
         if key not in seen_code:
-            stored = {"projectiles": [], **copy.deepcopy(row)}
-            seen_code[key] = stored
-            code.append(stored)
-        if identity not in seen_code[key]["projectiles"]:
-            seen_code[key]["projectiles"].append(identity)
-        return code.index(seen_code[key])
-
-    def excluded(call: dict[str, Any], source: dict[str, Any], child_type: Any = None) -> bool:
-        # Producer IL anchors, never line-based lexical ranges or numeric ID inference.
-        for record in _rows(source.get("records")):
-            receipt = record.get("identityPruning")
-            if receipt is not None and receipt != {"allowed": True, "refusal": None}:
-                continue
-            if not (all(call.get(key) is not None and call.get(key) == record.get(key)
-                        for key in ("method", "sourceMethodSha256", "sourceModuleVersionId"))
-                    and type(call.get("at")) is int):
-                continue
-            if call["at"] in record.get("excludedCallOffsets", []):
-                return True
-            candidates = [row for row in _rows(record.get("spawnTypeCandidates")) if row.get("at") == call["at"]]
-            if len(candidates) != 1 or type(child_type) is not int:
-                continue
-            row = candidates[0]
-            values = row.get("projectileTypes")
-            if (type(row.get("at")) is int and row.get("scope") in (
-                    "all_surviving_local_writes_are_integer_literals; conservative_union_not_execution",
-                    "reaching_literal_local_stores; conservative_control_flow_union_not_execution")
-                    and isinstance(values, list) and values and all(type(value) is int for value in values)
-                    and child_type not in values):
-                return True
-        return False
+            seen_code[key] = len(code)
+            code.append({"projectiles": [], **copy.deepcopy(row)})
+        index = seen_code[key]
+        if identity not in code[index]["projectiles"]:
+            code[index]["projectiles"].append(identity)
+        return index
 
     visited_profile_paths: set[str] = set()
 
@@ -589,6 +602,8 @@ def mechanics_context(raw: dict[str, Any]) -> dict[str, Any] | None:
         calls = links.get("sourceCalls", [])
         if known_projectile_references(links):
             for call in _rows(link_view.get("sourceCalls")):
+                if reference.get("nativeCSharpSourceReading") == SOURCE_READING:
+                    call.pop("metadataToken", None)  # Internal MethodDef proof, not model text.
                 location = call.get("sourceLocation")
                 if (isinstance(location, dict) and isinstance(location.get("sourceRecord"), str)
                         and set(location) <= {"sourceRecord", "statement", "predicates", "scope"}):
@@ -600,6 +615,12 @@ def mechanics_context(raw: dict[str, Any]) -> dict[str, Any] | None:
                     call["sourceLocation"] = _compact_raw_source_coordinates(
                         call["sourceLocation"], call, len(code))
         references = links.get("references")
+        methods = {}
+        if (source is not None and isinstance(references, list) and references
+                and ("attackReference" not in profile or _same_actor(reference, source["identity"]))):
+            methods = {key: row for key, (_, row) in _unique_methods(source["records"]).items()
+                       if (row.get("excludedCallOffsets") or row.get("spawnTypeCandidates"))
+                       and _pruning_allowed(row)}
         if "references" in links:
             link_view["references"] = [] if isinstance(references, list) else copy.deepcopy(references)
         for index, child in enumerate(references if isinstance(references, list) else []):
@@ -615,12 +636,8 @@ def mechanics_context(raw: dict[str, Any]) -> dict[str, Any] | None:
             if isinstance(child.get("profile"), dict):
                 child_view["profileSourcePath"] = child_path
             alias_target = any(target == child_path or target.startswith(child_path + ".") for target in alias_targets)
-            if (not alias_target and source is not None and isinstance(calls, list) and isinstance(indices, list) and indices
-                    and all(type(i) is int and 0 <= i < len(calls) and isinstance(calls[i], dict)
-                            and excluded(calls[i], source, child.get("type")) for i in indices)):
-                reason = ("all_indexed_calls_in_identity_excluded_arms"
-                          if all(excluded(calls[i], source) for i in indices) else
-                          "all_indexed_calls_exclude_child_type_under_identity_assumption")
+            reason = None if alias_target else _child_exclusion(calls, indices, child.get("type"), methods)
+            if reason:
                 omitted.append({"parentPath": path, "child": child.get("type"), "reason": reason})
                 child_view["referenceExclusion"] = reason
                 continue

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any
 
 from .author_mechanics_policy import _bound_candidates, _definition
@@ -56,14 +57,18 @@ def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
 
 
+_AMMO_PROFILES = ("projectileRaw", "weaponShootFieldProjectileRaw", "nativeReplacementProjectileRaw",
+                  "playerInventoryProjectileRaw", "fallbackProjectileRaw")
+_PROFILE_ROOTS = ("directProjectileRaw", "effectiveProjectileRaw")
+
+
 def _profiles(item: dict):
     """Only shipped projectile-profile owners, never arbitrary item metadata."""
     from .native_references import known_projectile_references
-    pending = [item.get('directProjectileRaw'), item.get('effectiveProjectileRaw')]
+    pending = [item.get(key) for key in _PROFILE_ROOTS]
     ammo = item.get('ammoRaw')
     if isinstance(ammo, dict):
-        for key in ('projectileRaw', 'weaponShootFieldProjectileRaw', 'nativeReplacementProjectileRaw',
-                    'playerInventoryProjectileRaw', 'fallbackProjectileRaw'):
+        for key in _AMMO_PROFILES:
             value = ammo.get(key)
             pending.extend(value if isinstance(value, list) else [value])
     seen = set()
@@ -182,8 +187,12 @@ def _body_plan(graph: dict[str, Any], node: dict[str, Any]) -> tuple[dict[int, A
     return ({}, residual) if residual is not None else None
 
 
-def prepare_whole_method_author(item: dict) -> tuple[dict, list[dict]]:
-    """Select only unchanged whole bodies tied to one exact parent definition."""
+def prepare_whole_method_author(item: dict, *, borrow_unchanged: bool = False) -> tuple[dict, list[dict]]:
+    """Select only unchanged whole bodies tied to one exact parent definition.
+
+    The Author card builder reads its input and detaches the emitted view.
+    At that seam an alternative can borrow unchanged raw capture subtrees.
+    """
     from .mechanics_context import _author_source_graph, _source
     if item.get('generatedData') or not isinstance(item.get('parentSourceGraph'), dict):
         return item, []
@@ -237,14 +246,8 @@ def prepare_whole_method_author(item: dict) -> tuple[dict, list[dict]]:
     if not choices:
         return item, []
     selected = {tuple(choice['definition']) for choice in choices}
-    result = dict(item)
-    try:
-        for key in ('directProjectileRaw', 'effectiveProjectileRaw', 'ammoRaw'):
-            if key in item:
-                result[key] = copy.deepcopy(item[key])
-    except RecursionError:
-        return item, []
-    for profile in _profiles(result):
+    overrides = {}
+    for profile in _profiles(item):
         if _source(profile) is None:
             continue
         reference, mechanics = profile['attackReference'], profile['mechanicsSource']
@@ -253,17 +256,60 @@ def prepare_whole_method_author(item: dict) -> tuple[dict, list[dict]]:
         if not bound:
             continue
         removed = {i for _, i, _ in bound}
-        # Superseded approximate bodies must not remain as a second truth, nor
-        # supply excludedCallOffsets/spawnTypeCandidates to child filtering.
-        mechanics['records'] = [r for i, r in enumerate(mechanics['records']) if i not in removed]
+        definitions = {_definition(strict) for strict, _, _ in bound}
+        gaps = list(mechanics['unresolved'])
         for strict, _, approximate in bound:
             for gap in approximate.get('unresolved', []):
                 marker = strict['method'] + ':superseded_identity_approximation:' + gap
-                if marker not in mechanics['unresolved']:
-                    mechanics['unresolved'].append(marker)
-            for record in reference['nativeCSharpSource']['records']:
-                if _definition(record) == _definition(strict):
-                    record.pop('identitySpecialized', None)
+                if marker not in gaps:
+                    gaps.append(marker)
+        # Superseded approximations can no longer filter child calls. Keep the
+        # huge capture and its untouched definitions under their original owner.
+        mechanics = {**mechanics, 'unresolved': gaps,
+                     'records': [r for i, r in enumerate(mechanics['records']) if i not in removed]}
+        source = reference['nativeCSharpSource']
+        records = [{k: v for k, v in record.items() if k != 'identitySpecialized'}
+                   if _definition(record) in definitions and 'identitySpecialized' in record else record
+                   for record in source['records']]
+        reference = {**reference, 'nativeCSharpSource': {**source, 'records': records}}
+        overrides[id(profile)] = {**profile, 'attackReference': reference, 'mechanicsSource': mechanics}
+
+    from .native_references import known_projectile_references
+
+    def rewrite(profile: Any) -> Any:
+        if not isinstance(profile, dict):
+            return profile
+        result = overrides.get(id(profile), profile)
+        links = result.get('referencedProjectiles')
+        if not known_projectile_references(links):
+            return result
+        rows = links['references']
+        changed = rows
+        for index, row in enumerate(rows):
+            old = row.get('profile')
+            child = rewrite(old)
+            if child is not old:
+                if changed is rows:
+                    changed = rows.copy()
+                changed[index] = {**row, 'profile': child}
+        return {**result, 'referencedProjectiles': {**links, 'references': changed}} if changed is not rows else result
+
+    try:
+        result = dict(item)
+        for key in _PROFILE_ROOTS:
+            if key in item:
+                result[key] = rewrite(item[key])
+        ammo = item.get('ammoRaw')
+        if isinstance(ammo, dict):
+            result['ammoRaw'] = {**ammo, **{
+                key: [rewrite(row) for row in ammo[key]] if isinstance(ammo[key], list) else rewrite(ammo[key])
+                for key in _AMMO_PROFILES if key in ammo}}
+        if not borrow_unchanged:
+            for key in (*_PROFILE_ROOTS, 'ammoRaw'):
+                if key in result:
+                    result[key] = copy.deepcopy(result[key])
+    except RecursionError:
+        return item, []
     return result, choices
 
 
@@ -365,3 +411,63 @@ def apply_whole_method_author(raw: dict, choices: list[dict]) -> bool:
     residual_reading = _RESIDUAL_READING if any(choice['residual'] for choice in choices) else ''
     raw['item']['parentSourceGraphReading'] = _READING + residual_reading + ' ' + raw['item'].get('parentSourceGraphReading', '')
     return True
+
+
+_MVID = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
+_SHA256 = re.compile(r'[0-9a-f]{64}')
+_EXPORT_LIMITS = {'nodes', 'edges', 'helperDepth', 'characters', 'allocatedCharacters',
+                  'reservedCatalogCoverageCharacters', 'discoveryNodes', 'discoveryEdges'}
+
+
+def omit_graph_build_receipts(parents: dict) -> None:
+    """Lossy Author normalization on stage-owned graphs, after source binding.
+
+    Discovery limits, ranking and build fingerprints are useful to the extractor
+    but are not gameplay. Keep the actual omission counts, coverage, provenance
+    names, actor selection kind, blocked reads, edges and unresolved reasons.
+    Never collapse distinct builds of a module or bodies of a named method.
+    """
+    graphs = []
+    modules, methods = {}, {}
+    for parent in parents.values():
+        raw = parent.get('packet', {}).get('raw', {})
+        item = raw.get('item')
+        if 'generatedParent' in raw or not isinstance(item, dict) or 'parentSourceGraph' not in item:
+            continue
+        graph = item['parentSourceGraph']
+        if (not _known_graph(graph) or graph.get('source') != 'parent_reachable_compiled_source_graph'
+                or type(graph.get('version')) is not int or graph['version'] != 1
+                or not isinstance(graph.get('scope'), str) or not graph['scope']
+                or not isinstance(graph.get('unresolved'), list) or not isinstance(graph.get('roots'), list)
+                or any(type(graph.get(key)) is not int or graph[key] < 0 for key in
+                       ('omittedNodeCount', 'omittedEdgeCount', 'omittedRootCount', 'omittedBodyCount'))
+                or graph.get('completeness') not in ('partial_source_graph', 'bounded_source_graph; runtime_dispatch_unknown')
+                or not isinstance(graph.get('limits'), dict) or graph['limits'].keys() != _EXPORT_LIMITS
+                or any(type(n) is not int or not 0 <= n <= 2147483647 for n in graph['limits'].values())):
+            return
+        for module in graph['modules']:
+            name, mvid = module.get('assembly'), module['mvid']
+            if (not isinstance(name, str) or not name or not _MVID.fullmatch(mvid)
+                    or modules.setdefault(name, mvid) != mvid):
+                return
+        for node in graph['nodes']:
+            member = graph['members'][node['method']]
+            key = graph['modules'][member['module']]['assembly'], member['name']
+            digest = node.get('sha256')
+            if (not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+                    or methods.setdefault(key, digest) != digest):
+                return
+        graphs.append(graph)
+
+    for graph in graphs:
+        del graph['limits']
+        for module in graph['modules']:
+            del module['mvid']
+        for node in graph['nodes']:
+            del node['sha256']
+            if node.get('sourceSelection') in ('mechanical_core', 'optional_source'):
+                del node['sourceSelection']
+            identity = node.get('nativeIdentity')
+            if (isinstance(identity, dict) and identity.get('selection') == 'certified_receiver_identity_cfg'
+                    and type(identity.get('selectedEdgeCount')) is int and 0 <= identity['selectedEdgeCount'] <= 2147483647):
+                del identity['selectedEdgeCount']
