@@ -68,12 +68,18 @@ def _rule(name: str) -> dict:
 def project_collision_behavior(reference: dict[str, Any]) -> dict[str, Any]:
     """Return a detached reference with only certified helper bodies simplified."""
     out = copy.deepcopy(reference)
+    _simplify_collision_behavior(out)
+    return out
+
+
+def _simplify_collision_behavior(reference: dict[str, Any]) -> None:
+    """Replace certified helpers in an already detached source tree."""
     if (reference.get("source") != "read_only_native_attack_source" or type(reference.get("version")) is not int
             or reference["version"] != 1 or not isinstance(reference.get("sourceMethods"), list)):
-        return out
-    collision = out.get("collision")
+        return
+    collision = reference.get("collision")
     if not isinstance(collision, dict) or not isinstance(collision.get("predicateSources"), list):
-        return out
+        return
     roster = reference["sourceMethods"]
     for index, program in enumerate(collision["predicateSources"]):
         if not isinstance(program, dict):
@@ -89,4 +95,3 @@ def project_collision_behavior(reference: dict[str, Any]) -> dict[str, Any]:
         if digest != _GRAPH_HASHES[name] or not all(_certificate_present(roster, dep) for dep in dependencies):
             continue
         collision["predicateSources"][index] = {"method": program["method"], "geometryRule": _rule(name)}
-    return out

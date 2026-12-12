@@ -10,16 +10,17 @@ import copy
 import json
 import re
 from dataclasses import replace
-from typing import Any
+from functools import cache
+from typing import Any, Callable
 
-from infini_local.pipelines.context.attack_geometry import project_collision_behavior
+from infini_local.pipelines.context.attack_geometry import _simplify_collision_behavior
 from infini_local.pipelines.context.attack_draw import project_draw_layers
 from infini_local.pipelines.context.attack_namespaces import (
     NATIVE_NAMESPACE_LEGEND, shorten_expression_names, shorten_symbol_name, shorten_symbol_signature,
 )
 
 from infini_local.pipelines.context.attack_expressions import (
-    _Parser, _Term, _render, compact_attack_expressions,
+    _Parser, _Term, _compact_owned_attack_expressions, _render,
 )
 
 _PROGRAM_COVERAGE = "connected_source_slice; opaque_fields_calls_and_address_aliases_are_symbolic"
@@ -76,16 +77,18 @@ def _expression_names(text: str, names: dict[str, str], *, rgba_multiply: bool =
 
 
 def _map_expressions(program: dict, names: dict[str, str], *, preserve_unbound_opaque: bool = False,
-                     short_namespaces: bool = False) -> bool:
+                     short_namespaces: bool = False,
+                     write: Callable[[dict, str, Any], None] = dict.__setitem__) -> bool:
     symbols = program["symbols"]
     namespace_changed = False
+    rgba_multiply = symbols.get("Color.op_Multiply") == "Xna.Color.op_Multiply(Xna.Color,float)"
+    rgba_white = symbols.get("Color.get_White") == "Xna.Color.get_White()"
 
+    @cache
     def expression(text: str) -> str:
         nonlocal namespace_changed
         try:
-            rendered = _expression_names(text, names,
-                rgba_multiply=symbols.get("Color.op_Multiply") == "Xna.Color.op_Multiply(Xna.Color,float)",
-                rgba_white=symbols.get("Color.get_White") == "Xna.Color.get_White()")
+            rendered = _expression_names(text, names, rgba_multiply=rgba_multiply, rgba_white=rgba_white)
         except (ValueError, IndexError, RecursionError):
             # An opaque expression without any renamed dependency can stay
             # literal. If it may refer to one, retain the complete namespace.
@@ -104,16 +107,16 @@ def _map_expressions(program: dict, names: dict[str, str], *, preserve_unbound_o
         nonlocal namespace_changed
         for key in ("expression", "receiver"):
             if isinstance(value.get(key), str):
-                value[key] = expression(value[key])
+                write(value, key, expression(value[key]))
         if short_namespaces and isinstance(value.get("call"), str):
             call = shorten_symbol_name(value["call"])
             namespace_changed |= call != value["call"]
-            value["call"] = call
+            write(value, "call", call)
     for observation in program["observations"]:
         row(observation)
         if isinstance(observation.get("arguments"), dict):
-            observation["arguments"] = {key: expression(value) if isinstance(value, str) else value
-                                        for key, value in observation["arguments"].items()}
+            write(observation, "arguments", {key: expression(value) if isinstance(value, str) else value
+                                            for key, value in observation["arguments"].items()})
     for dependency in program["dependencies"].values():
         if isinstance(dependency, dict):
             row(dependency)
@@ -121,50 +124,53 @@ def _map_expressions(program: dict, names: dict[str, str], *, preserve_unbound_o
                 row(use)
     for predicate in program["predicates"]:
         if isinstance(predicate.get("inputs"), list):
-            predicate["inputs"] = [expression(value) if isinstance(value, str) else value
-                                   for value in predicate["inputs"]]
+            write(predicate, "inputs", [expression(value) if isinstance(value, str) else value for value in predicate["inputs"]])
     if short_namespaces:
         shortened = {shorten_symbol_name(name): shorten_symbol_signature(value)
                      for name, value in symbols.items()}
         namespace_changed |= shortened != symbols
-        program["symbols"] = shortened
+        write(program, "symbols", shortened)
         if isinstance(program.get("method"), str):
             method = shorten_symbol_signature(program["method"])
             namespace_changed |= method != program["method"]
-            program["method"] = method
+            write(program, "method", method)
     return namespace_changed
 
 
-def _program(value: dict) -> dict:
-    out = copy.deepcopy(value)
-    # Unknown program/row schemas retain their complete reference namespace.
-    out.pop("sourceModuleVersionId", None)
-    out.pop("sourceMethodSha256", None)
-    out.pop("metadataToken", None)
+def _program(value: dict, *, owned: bool = False) -> dict:
+    out = value if owned else copy.deepcopy(value)
     if not (isinstance(out.get("observations"), list) and isinstance(out.get("dependencies"), dict)
             and isinstance(out.get("predicates"), list) and isinstance(out.get("symbols"), dict)):
-        return copy.deepcopy(value)
-    names = {name: f"d{index}" for index, name in enumerate(out["dependencies"])}
+        return out
     # Reserved identifier collision / unsupported expression: retain the complete
     # original names. There is no partial renaming and no guessed syntax.
     known_program = {"method", "observations", "dependencies", "predicates", "symbols", "coverage",
-                     "unresolved", "identityWindows", "predicateSources", "identitySelection", "identityAlternatives"}
+                     "unresolved", "identityWindows", "predicateSources", "identitySelection", "identityAlternatives",
+                     "sourceModuleVersionId", "sourceMethodSha256", "metadataToken"}
     known_row = _ROW_FIELDS
     rows = [*out["observations"], *out["dependencies"].values(), *out["predicates"]]
     if (not set(out) <= known_program or any(not isinstance(row, dict) or not set(row) <= known_row
             or not isinstance(row.get("orderedSourceUses", []), list) for row in rows)):
-        return copy.deepcopy(value)
+        return out
     rows += [use for row in rows for use in row.get("orderedSourceUses", [])]
     if any(not isinstance(row, dict) or not set(row) <= known_row for row in rows):
-        return copy.deepcopy(value)
+        return out
+    # Unknown program/row schemas retain their complete reference namespace.
+    out.pop("sourceModuleVersionId", None)
+    out.pop("sourceMethodSha256", None)
+    out.pop("metadataToken", None)
+    names = {name: f"d{index}" for index, name in enumerate(out["dependencies"])}
     removed_literals = set()
-    original_text = str(out)
     # One scan retains the exact ASCII identifier boundaries and reserved-name
     # set without searching the whole program once for every dependency.
     reserved = set(names.values())
     if not reserved or not any(match.group(0) in reserved for match in re.finditer(
-            r"(?<![A-Za-z0-9_])d[0-9]+(?![A-Za-z0-9_])", original_text)):
-        renamed = copy.deepcopy(out)
+            r"(?<![A-Za-z0-9_])d[0-9]+(?![A-Za-z0-9_])", str(out))):
+        edits: list[tuple[dict, str, Any]] = []
+        def write(row: dict, key: str, replacement: Any) -> None:
+            if row[key] is not replacement:
+                edits.append((row, key, row[key]))
+                row[key] = replacement
         try:
             literals = {
                 name: row["expression"] for name, row in out["dependencies"].items()
@@ -174,13 +180,13 @@ def _program(value: dict) -> dict:
                 and re.fullmatch(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", row["expression"])
             }
             # Never inline live/guarded/addressed definitions across their reads.
-            _map_expressions(renamed, names | literals)
+            _map_expressions(out, names | literals, write=write)
         except (ValueError, IndexError, TypeError, AttributeError, RecursionError):
-            pass
+            for row, key, previous in reversed(edits):
+                row[key] = previous
         else:
-            renamed["dependencies"] = {names[key]: child for key, child in renamed["dependencies"].items()}
+            out["dependencies"] = {names[key]: child for key, child in out["dependencies"].items()}
             removed_literals = {names[key] for key in literals}
-            out = renamed
     # A shared step order preserves interleaving between dependencies, predicates,
     # observations and addressed-local uses. Removing offsets outright would lose
     # whether a live read precedes a write when both are in the same block.
@@ -403,7 +409,8 @@ def _selected_program(value: dict, identity: Any) -> dict:
     # Keep unfamiliar original data instead of allowing a new producer version
     # to silently make this reader discard it. Known graph fields come from the
     # selected source; selectedEdges is dump-only provenance, not an LLM decision.
-    out = copy.deepcopy(selected)
+    # The caller walks and detaches the selected tree immediately afterwards.
+    out = dict(selected)
     if "identityAlternatives" in out:
         out["identityAlternatives"] = _identity_alternatives(out["identityAlternatives"])
     out["identitySelection"] = {
@@ -444,7 +451,9 @@ def project_attack_behavior(reference: dict[str, Any]) -> dict[str, Any]:
     selected = select(reference)
     if unrecognized_selection:
         return copy.deepcopy(reference)
-    out = compact_attack_expressions(project_collision_behavior(selected))
+    out = selected  # select() already detached every surviving field.
+    _simplify_collision_behavior(out)
+    _compact_owned_attack_expressions(out)
     certificates = out.get("sourceMethods", [])
 
     def visit(value: Any) -> Any:
@@ -454,9 +463,13 @@ def project_attack_behavior(reference: dict[str, Any]) -> dict[str, Any]:
             return value
         if isinstance(value.get("method"), str) and (
                 "sourceMethodSha256" in value or all(key in value for key in ("observations", "dependencies", "predicates", "symbols"))):
-            behavior = _program(value)
-            value = project_draw_layers(value, behavior, certificates) or behavior
-        return {key: visit(child) for key, child in value.items()}
+            # Draw recognition reads the input certificate, not the unprojected body.
+            source = {key: value.get(key) for key in ("method", "sourceModuleVersionId", "sourceMethodSha256")}
+            behavior = _program(value, owned=True)
+            value = project_draw_layers(source, behavior, certificates) or behavior
+        for key, child in value.items():
+            value[key] = visit(child)
+        return value
 
     # This roster exists solely to certify the capture, not to describe behavior.
     out.pop("sourceMethods", None)

@@ -116,13 +116,12 @@ def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[d
 
     # Full methods outrank partial graphs. Collect these choices by ID without
     # copying every graph for every record; measure only genuine alternatives.
-    chosen = {}
     preferred = set(preferred_source_records or ())
+    chosen = {key: record for key, record in records.items()
+              if record["coverage"] == "whole_method" or key in preferred}
     best_size, best_view = None, None
     for identity, record in records.items():
-        if record["coverage"] == "whole_method" or identity in preferred:
-            chosen[identity] = record
-            best_size, best_view = None, None
+        if identity in chosen:
             alternative = _specialized_record(reference, record)
             if alternative is None:
                 continue
@@ -130,7 +129,8 @@ def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[d
             alternative = record
         if best_size is None:
             best_size, best_view = measured_view(chosen)
-        selection = {**chosen, identity: alternative}
+        selection = {key: (alternative if key == identity else chosen[key]) for key in records
+                     if key == identity or key in chosen}
         size, view = measured_view(selection)
         if size < best_size:
             chosen, best_size, best_view = selection, size, view

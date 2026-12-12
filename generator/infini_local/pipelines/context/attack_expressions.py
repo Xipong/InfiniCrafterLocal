@@ -9,6 +9,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
+from functools import cache
 from typing import Any, Callable
 
 _BINARY = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
@@ -176,34 +177,32 @@ def _pretty(text: str) -> str:
         tree = _Parser(text, compact=False).parse()
         if _render(tree, compact=False) != text:
             return text
-        result = _render(tree, compact=True)
-        if _restore(result) != text:
-            raise ValueError("non-reversible source syntax")
-        return result
+        return _render(tree, compact=True)
     except (IndexError, RecursionError):
         return text
 
 
-def _map_program_expressions(value: Any, convert: Callable[[str], str], symbols: Callable[[str], str]) -> None:
+def _map_program_expressions(value: Any, convert: Callable[[str], str], symbols: Callable[[str], str],
+                             write: Callable[[dict, str, Any], None] = dict.__setitem__) -> None:
     def expression(row: dict[str, Any]) -> None:
         for key in ("expression", "receiver"):
             if isinstance(row.get(key), str):
-                row[key] = convert(row[key])
+                write(row, key, convert(row[key]))
 
     if isinstance(value, list):
         for child in value:
-            _map_program_expressions(child, convert, symbols)
+            _map_program_expressions(child, convert, symbols, write)
     elif isinstance(value, dict):
         if isinstance(value.get("method"), str) and "sourceMethodSha256" in value:
-            value["method"] = symbols(value["method"])
+            write(value, "method", symbols(value["method"]))
         if isinstance(value.get("method"), str) and all(key in value for key in ("observations", "dependencies", "predicates", "symbols")):
-            value["symbols"] = {key: symbols(item) if isinstance(item, str) else item for key, item in value["symbols"].items()}
+            write(value, "symbols", {key: symbols(item) if isinstance(item, str) else item for key, item in value["symbols"].items()})
             for row in value["observations"]:
                 if not isinstance(row, dict):
                     continue
                 expression(row)
                 if isinstance(row.get("arguments"), dict):
-                    row["arguments"] = {key: convert(item) if isinstance(item, str) else item for key, item in row["arguments"].items()}
+                    write(row, "arguments", {key: convert(item) if isinstance(item, str) else item for key, item in row["arguments"].items()})
             for row in value["dependencies"].values():
                 if isinstance(row, dict):
                     expression(row)
@@ -212,34 +211,43 @@ def _map_program_expressions(value: Any, convert: Callable[[str], str], symbols:
                             expression(use)
             for row in value["predicates"]:
                 if isinstance(row, dict) and isinstance(row.get("inputs"), list):
-                    row["inputs"] = [convert(item) if isinstance(item, str) else item for item in row["inputs"]]
+                    write(row, "inputs", [convert(item) if isinstance(item, str) else item for item in row["inputs"]])
         for key, child in value.items():
             # Direct C# source has its own schema and local helper namespace;
             # even an unfamiliar version must not be reinterpreted as IL rows.
             if key != "interactionSources":
-                _map_program_expressions(child, convert, symbols)
+                _map_program_expressions(child, convert, symbols, write)
 
 
 def compact_attack_expressions(reference: dict[str, Any]) -> dict[str, Any]:
     """Return a detached model view; unrecognized source syntax remains literal."""
     out = copy.deepcopy(reference)
-    if reference.get("source") != "read_only_native_attack_source" or type(reference.get("version")) is not int or reference["version"] != 1 or "expressionNotation" in reference:
-        return out
+    _compact_owned_attack_expressions(out)
+    return out
+
+
+def _compact_owned_attack_expressions(out: dict[str, Any]) -> None:
+    if out.get("source") != "read_only_native_attack_source" or type(out.get("version")) is not int or out["version"] != 1 or "expressionNotation" in out:
+        return
     changed = False
 
+    @cache
     def convert(text: str) -> str:
         nonlocal changed
         try:
             result = _pretty(text)
         except ValueError:
             result = text
-        if _restore(result) != text:
+        if result != text and _restore(result) == text:
+            changed = True
+            return result
+        if _restore(text) != text:
             # Reserved notation collision: preserve the whole observation instead
             # of letting a future source atom acquire a different meaning.
             raise ValueError("source notation collision")
-        changed |= result != text
-        return result
+        return text
 
+    @cache
     def symbol(text: str) -> str:
         nonlocal changed
         result = _symbol_view(text)
@@ -248,13 +256,21 @@ def compact_attack_expressions(reference: dict[str, Any]) -> dict[str, Any]:
         changed |= result != text
         return result
 
+    # One detached tree serves both outcomes. Undo only the edited fields when
+    # a late opaque row refuses notation instead of cloning the entire capture.
+    edits: list[tuple[dict, str, Any]] = []
+    def write(row: dict, key: str, value: Any) -> None:
+        if row[key] is not value:
+            edits.append((row, key, row[key]))
+            row[key] = value
     try:
-        _map_program_expressions(out, convert, symbol)
+        _map_program_expressions(out, convert, symbol, write)
     except (ValueError, TypeError, AttributeError):
-        return copy.deepcopy(reference)
+        for row, key, original in reversed(edits):
+            row[key] = original
+        return
     if changed:
         out["expressionNotation"] = copy.deepcopy(_GUIDE)
-    return out
 
 
 def expand_attack_expressions(reference: dict[str, Any]) -> dict[str, Any]:
