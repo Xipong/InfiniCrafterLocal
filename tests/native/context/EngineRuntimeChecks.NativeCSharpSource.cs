@@ -115,6 +115,31 @@ internal static partial class EngineRuntimeChecks
         Equal(before, CSharpSourceFixture.Executions, "source fixture never executes hooks");
     }
 
+    private static void NativeCSharpSnapshotTracksContent()
+    {
+        var read = CSharpOwner.GetMethod("ReadNativeImage", CSharpFlags)!;
+        string path = Path.GetTempFileName();
+        try
+        {
+            byte[] Read(int max = int.MaxValue) => (byte[])read.Invoke(null, new object[] { path, max })!;
+            byte[] bytes = new byte[32769];
+            File.WriteAllBytes(path, bytes);
+            byte[] original = Read();
+            Equal(true, ReferenceEquals(original, Read()), "independent readers share identical bytes");
+            CSharpSourceRefuses(() => Read(bytes.Length - 1), "csharp_pe_size_bound");
+            var stamp = File.GetLastWriteTimeUtc(path);
+            bytes[^1] = 123;
+            File.WriteAllBytes(path, bytes);
+            File.SetLastWriteTimeUtc(path, stamp);
+            byte[] changed = Read();
+            Equal(true, changed.AsSpan().SequenceEqual(bytes), "same-size replacement changes the last partial block");
+            Equal((byte)0, original[^1], "the first reader retains its immutable snapshot");
+            File.WriteAllBytes(path, new byte[] { 45 });
+            Equal(true, Read().SequenceEqual(new byte[] { 45 }), "a shorter image cannot inherit the old tail");
+        }
+        finally { File.Delete(path); }
+    }
+
     private static void NativeCSharpTokenSeparatesOverloads()
     {
         var a = typeof(TokenFixture).GetMethod("Same", new[] { typeof(int) })!;

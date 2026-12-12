@@ -18,13 +18,48 @@ namespace InfiniCrafterLocal.Common.Services;
 
 public sealed partial class GeneratorClient
 {
+    // Cecil and ILSpy can start in either order. Never retain a third owner
+    // or trust path, timestamp, length or MVID alone after a file replacement.
+    // Compare the entire open file to the private read-only snapshot. Readers,
+    // lifetime and semantic checks stay independent.
+    private static readonly WeakReference<byte[]> nativePeSnapshot = new(null!);
+
+    private static byte[] ReadNativeImage(string path, int maximumBytes)
+    {
+        lock (nativePeSnapshot)
+        {
+            using var input = File.OpenRead(path);
+            long length = input.Length;
+            if (length <= 0 || length > maximumBytes) throw new NotSupportedException("csharp_pe_size_bound");
+            if (nativePeSnapshot.TryGetTarget(out var image) && length == image.Length)
+            {
+                Span<byte> block = stackalloc byte[8192];
+                int offset = 0;
+                while (offset < image.Length)
+                {
+                    var part = block[..Math.Min(block.Length, image.Length - offset)];
+                    input.ReadExactly(part);
+                    if (!part.SequenceEqual(image.AsSpan(offset, part.Length))) break;
+                    offset += part.Length;
+                }
+                if (offset == image.Length && input.ReadByte() == -1) return image;
+                input.Position = 0;
+            }
+            byte[] fresh = GC.AllocateUninitializedArray<byte>((int)length);
+            input.ReadExactly(fresh);
+            if (input.ReadByte() != -1) throw new IOException("native_pe_changed_during_read");
+            nativePeSnapshot.SetTarget(fresh);
+            return fresh;
+        }
+    }
+
     private sealed record NativeMetadata(Mono.Cecil.AssemblyDefinition Assembly, PEReader Pe);
     private static readonly Lazy<NativeMetadata?> NativeMethodMetadata = new(() =>
     {
         try
         {
             string path = typeof(Player).Assembly.Location;
-            byte[] image = File.ReadAllBytes(path);
+            byte[] image = ReadNativeImage(path, Array.MaxLength);
             var assembly = Mono.Cecil.AssemblyDefinition.ReadAssembly(new MemoryStream(image, writable: false));
             if (assembly.MainModule.Mvid != typeof(Player).Module.ModuleVersionId) { assembly.Dispose(); return null; }
             // Share the private, read-only snapshot with Cecil instead of

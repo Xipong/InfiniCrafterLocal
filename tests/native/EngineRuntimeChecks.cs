@@ -135,6 +135,7 @@ internal static partial class EngineRuntimeChecks
             ("projectile attack source expanded dependency bound", ProjectileAttackSourceExpandedDependencyBound),
             ("parent source graph native spawn candidate provenance", ParentSourceGraphRetainsNativeSpawnCandidateProvenance),
             ("native CSharp closed exception region admission", NativeCSharpClosedExceptionRegions),
+            ("native CSharp PE snapshot tracks exact content", NativeCSharpSnapshotTracksContent),
             ("native CSharp token separates overloads and modules", NativeCSharpTokenSeparatesOverloads),
             ("native CSharp source exact PE identity and no execution", NativeCSharpSourceVerifiesExactPeWithoutExecution),
             ("native CSharp source semantic method header verification", NativeCSharpSourceVerifiesMethodHeader),

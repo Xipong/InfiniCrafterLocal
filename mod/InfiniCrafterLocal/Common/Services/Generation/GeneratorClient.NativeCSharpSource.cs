@@ -143,7 +143,7 @@ public sealed partial class GeneratorClient
         internal NativeCSharpModule(string path, byte[] bytes, Guid expected)
         {
             if (bytes.Length == 0 || bytes.Length > NativeCSharpPeLimit) throw new NotSupportedException("csharp_pe_size_bound");
-            // Take ownership of File.ReadAllBytes' private buffer. With a
+            // Borrow the private, immutable native image. With a
             // MemoryStream, PEReader copies the entire .text section on the
             // first method access in addition to the already resident image.
             Path = path; image = ImmutableCollectionsMarshal.AsImmutableArray(bytes); Sha256 = CSharpHash(bytes);
@@ -311,7 +311,6 @@ public sealed partial class GeneratorClient
     {
         internal readonly MethodInfo Method;
         internal readonly NativeCSharpModule Module;
-        internal readonly CSharpDecompiler Decompiler;
         internal readonly SyntaxTree Tree;
         internal readonly MethodDeclaration Declaration;
         internal readonly int Nodes, Characters;
@@ -347,8 +346,8 @@ public sealed partial class GeneratorClient
             Method = method; Module = module;
             var settings = new DecompilerSettings { ThrowOnAssemblyResolveErrors = true };
             // Transform state and cancellation belong to this document only.
-            Decompiler = new CSharpDecompiler(module.GetTypeSystem(cancellation), settings) { CancellationToken = cancellation };
-            Tree = Decompiler.Decompile((MethodDefinitionHandle)MetadataTokens.Handle(method.MetadataToken));
+            var decompiler = new CSharpDecompiler(module.GetTypeSystem(cancellation), settings) { CancellationToken = cancellation };
+            Tree = decompiler.Decompile((MethodDefinitionHandle)MetadataTokens.Handle(method.MetadataToken));
             cancellation.ThrowIfCancellationRequested();
             Nodes = Tree.DescendantsAndSelf.Take(NativeCSharpNodeLimit + 1).Count();
             if (Nodes > NativeCSharpNodeLimit) throw new NotSupportedException("csharp_ast_node_bound");
@@ -488,9 +487,7 @@ public sealed partial class GeneratorClient
             string path = method.Module.FullyQualifiedName;
             if (!System.IO.Path.IsPathFullyQualified(path) || !System.IO.File.Exists(path))
                 throw new NotSupportedException("csharp_matching_pe_bytes_unavailable");
-            var info = new FileInfo(path);
-            if (info.Length > NativeCSharpPeLimit) throw new NotSupportedException("csharp_pe_size_bound");
-            nativeCSharpModule = new(path, System.IO.File.ReadAllBytes(path), method.Module.ModuleVersionId);
+            nativeCSharpModule = new(path, ReadNativeImage(path, NativeCSharpPeLimit), method.Module.ModuleVersionId);
         }
         nativeCSharpModule.Verify(method);
         cancellation.ThrowIfCancellationRequested();
