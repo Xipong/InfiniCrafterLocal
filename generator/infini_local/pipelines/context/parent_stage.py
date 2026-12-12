@@ -561,7 +561,7 @@ def _stage_projectile_profiles(raw: dict[str, Any], *, related: bool) -> Iterato
                     yield from profile_rows(profile, f"ammo.{section}[{index}]")
 
 
-def parent_context_for_stage(parents: dict[str, Any] | list[dict[str, Any]], *, stage: str, whole_sources: dict | None = None) -> dict[str, Any]:
+def parent_context_for_stage(parents: dict[str, Any] | list[dict[str, Any]], *, stage: str, whole_sources: dict | None = None, graph_expressions: bool = True) -> dict[str, Any]:
     """Same brief layout for every ingredient, followed by technical source facts.
 
     No name/category routing or chosen inheritance roles. Native mechanics source
@@ -681,7 +681,7 @@ def parent_context_for_stage(parents: dict[str, Any] | list[dict[str, Any]], *, 
             raw = row.get("packet", {}).get("raw", {})
             item = raw.get("item")
             if "generatedParent" not in raw and isinstance(item, dict):
-                inline_graph_immediates(item.get("parentSourceGraph"))
+                inline_graph_immediates(item.get("parentSourceGraph"), expressions=graph_expressions)
 
     # Author already has the shared-fact transport contract. Presentation stages
     # keep their existing literal wire rather than acquiring another decoding seam.

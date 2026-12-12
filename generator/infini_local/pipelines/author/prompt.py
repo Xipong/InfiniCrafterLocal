@@ -464,18 +464,22 @@ def build_llm_author_case(a: dict[str, Any], b: dict[str, Any], key: str) -> dic
         "A": {"packet": raw_parent_card_for_llm(a, attack_source_memo=attack_source_memo)},
         "B": {"packet": raw_parent_card_for_llm(b, attack_source_memo=attack_source_memo)},
     }
-    context = parent_context_for_stage(parents, stage="author")
-    compact_context = compact_author_parent_context(context)
     from infini_local.pipelines.context.whole_method_author import prepare_whole_method_author
     prepared_a, choice_a = prepare_whole_method_author(a)
     prepared_b, choice_b = prepare_whole_method_author(b)
+    # Presentation of expression trees must not choose a different source
+    # authority when both a strict whole method and a scoped view are available.
+    compare_sources = bool(choice_a or choice_b)
+    context = parent_context_for_stage(parents, stage="author", graph_expressions=not compare_sources)
+    compact_context = compact_author_parent_context(context)
     if choice_a or choice_b:
         alternatives = {
             "A": {"packet": raw_parent_card_for_llm(prepared_a, attack_source_memo=attack_source_memo)} if choice_a else parents["A"],
             "B": {"packet": raw_parent_card_for_llm(prepared_b, attack_source_memo=attack_source_memo)} if choice_b else parents["B"],
         }
         try:
-            candidate = parent_context_for_stage(alternatives, stage="author", whole_sources={"A": choice_a, "B": choice_b})
+            candidate = parent_context_for_stage(
+                alternatives, stage="author", whole_sources={"A": choice_a, "B": choice_b}, graph_expressions=False)
         except ValueError:
             candidate = None
         # Compare the actual shared view, including restored conditional child

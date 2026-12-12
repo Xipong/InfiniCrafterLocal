@@ -59,3 +59,46 @@ def test_literal_plan_counts_actual_json_savings():
     compact = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     assert saved == len(compact(rows)) - len(compact(projected))
     assert projected["120"][2][2:] == [["ldc.r4", -0.0], ["ldc.r4", -0.0]]
+
+
+def test_single_use_expression_keeps_live_read_site_float_precision_and_operand_order():
+    import json
+    from infini_local.pipelines.context.graph_immediates import _inline, known_graph_operand
+
+    rows = {
+        "101": ["ldarg", 0, [], 100],
+        "105": ["ldfld", {"member": 7}, ["101"], 100],
+        "112": ["ldc.r4", 0.9, [], 100],
+        "118": ["mul", None, ["112", "105"], 100],
+        "120": ["conv.r8", None, ["118"], 100],
+        "133": ["stfld", {"member": 8}, ["101", "120"], 100],
+    }
+    projected, saved = _inline(rows, {"133"})
+    assert set(projected) == {"133"}
+    assert projected["133"][2] == [
+        ["ldarg", 0, "101"],
+        ["conv.r8", ["mul", ["ldc.r4", 0.9], ["ldfld", 7, ["ldarg", 0, "101"], "105"]]],
+    ]
+    assert all(known_graph_operand(term) for term in projected["133"][2])
+    compact = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    assert saved == len(compact(rows)) - len(compact(projected))
+    assert _inline(rows, {"133"}, fold_expressions=False)[0]["105"] == [
+        "ldfld", {"member": 7}, [["ldarg", 0, "101"]], 100,
+    ]
+
+
+def test_checked_ops_shared_reads_and_cross_block_moves_stay_at_named_rows():
+    from infini_local.pipelines.context.graph_immediates import _inline
+    rows = {
+        "101": ["ldarg", 0, [], 100],
+        "105": ["ldfld", {"member": 7}, ["101"], 100],
+        "110": ["const", -2147483648, [], 100],
+        "112": ["add.ovf", None, ["105", "110"], 100],
+        "113": ["neg", None, ["105"], 100],
+        "133": ["call", {"member": 8}, ["112", "113"], 131],
+    }
+    projected, _ = _inline(rows, {"133"})
+    assert set(projected) == {"105", "112", "113", "133"}
+    assert projected["112"][0:3] == ["add.ovf", None, ["105", -2147483648]]
+    assert projected["113"][2] == ["105"]
+    assert projected["133"] == rows["133"]
