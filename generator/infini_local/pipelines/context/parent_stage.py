@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from infini_local.pipelines.context.stats import parent_stat_context
@@ -27,6 +27,20 @@ NATIVE_SOURCE_REFERENCE_RULE = (
 _LITERAL_NATIVE_FIELDS = frozenset({"tooltipLines", "tooltipSource", "generatedParent"})
 
 
+def _project_parent_rows(parents: dict[str, Any], project: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    """Detach packet metadata without copying the graph about to be replaced."""
+    result = {}
+    for label, row in parents.items():
+        packet = row.get("packet", {})
+        if "raw" not in packet:
+            result[label] = copy.deepcopy(row)
+            continue
+        shell = copy.deepcopy({**row, "packet": {**packet, "raw": None}})
+        shell["packet"]["raw"] = project(packet["raw"])
+        result[label] = shell
+    return result
+
+
 def _inline_single_use_native_facts(context: dict[str, Any]) -> dict[str, Any]:
     """Remove indirection used once in the physical shared-fact DAG.
 
@@ -34,17 +48,16 @@ def _inline_single_use_native_facts(context: dict[str, Any]) -> dict[str, Any]:
     Inlining its single-use child therefore never duplicates the child's body.
     Unrecognized, incomplete or cyclic reference graphs remain unchanged.
     """
-    original = copy.deepcopy(context)
     pool, parents = context.get("nativeSourceFacts"), context.get("parents")
     if (set(context) - {"parents", "nativeSourceFacts"} or not isinstance(pool, list)
             or not isinstance(parents, dict)):
-        return original
+        return copy.deepcopy(context)
     roots = {}
     for label, row in parents.items():
         packet = row.get("packet") if isinstance(row, dict) else None
         raw = packet.get("raw") if isinstance(packet, dict) else None
         if not isinstance(raw, dict):
-            return original
+            return copy.deepcopy(context)
         if "generatedParent" not in raw:
             roots[label] = raw
     counts = [0] * len(pool)
@@ -83,14 +96,14 @@ def _inline_single_use_native_facts(context: dict[str, Any]) -> dict[str, Any]:
         for raw in roots.values():
             scan(raw)
     except ValueError:
-        return original
+        return copy.deepcopy(context)
     if len(visited) != len(pool):
-        return original
+        return copy.deepcopy(context)
     # This special string encoding is defined only for a fact-pool entry.
     retained = [index for index, count in enumerate(counts) if count > 1
                 or isinstance(pool[index], dict) and "sourceTextValueParts" in pool[index]]
     if len(retained) == len(pool):
-        return original
+        return copy.deepcopy(context)
     indices = {old: new for new, old in enumerate(retained)}
 
     def rewrite(value: Any) -> Any:
@@ -104,15 +117,13 @@ def _inline_single_use_native_facts(context: dict[str, Any]) -> dict[str, Any]:
         return {name: copy.deepcopy(child) if name in _LITERAL_NATIVE_FIELDS else rewrite(child)
                 for name, child in value.items()}
 
-    for label, raw in roots.items():
-        original["parents"][label]["packet"]["raw"] = rewrite(raw)
+    result = {"parents": _project_parent_rows(
+        parents, lambda raw: copy.deepcopy(raw) if "generatedParent" in raw else rewrite(raw))}
     if retained:
-        original["nativeSourceFacts"] = [rewrite(pool[index]) for index in retained]
-    else:
-        original.pop("nativeSourceFacts")
+        result["nativeSourceFacts"] = [rewrite(pool[index]) for index in retained]
     # Removing one-reference wrappers and densely renumbering retained entries
     # can only shorten JSON. Do not serialize protected, possibly non-JSON data.
-    return original
+    return result
 
 
 def share_exact_native_parent_facts(parents: dict[str, Any]) -> dict[str, Any]:
@@ -230,9 +241,22 @@ def share_exact_native_parent_facts(parents: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(value, (dict, list, str)) or contains_literal(value):
             return None
         key = fingerprint(value)
-        minimum = 64 if (field == "requiredPredicates" and isinstance(value, list)
-                         and value and all(isinstance(v, str) and re.fullmatch(r"b[0-9]+", v) for v in value)) else 128
-        return key if not protected[key] and not forbidden[key] and lengths[key] >= minimum else None
+        if protected[key] or forbidden[key]:
+            return None
+        if lengths[key] >= 128:
+            return key
+        # Source scopes, repeated extraction warnings and method digests
+        # occur on many different records. Share the complete annotation,
+        # not code, identity, coverage or an individual predicate.
+        if lengths[key] >= 48:
+            if field in {"scope", "unresolved", "unknowns", "sha256", "sourceMethodSha256"} and isinstance(value, str):
+                return key
+            if field in {"unresolved", "unknowns"} and isinstance(value, list) and all(isinstance(v, str) for v in value):
+                return key
+        if (lengths[key] >= 64 and field == "requiredPredicates" and isinstance(value, list)
+                and value and all(isinstance(v, str) and re.fullmatch(r"b[0-9]+", v) for v in value)):
+            return key
+        return None
 
     def count(value: Any, field: str | None = None) -> None:
         nonlocal existing_source_reference
@@ -270,18 +294,16 @@ def share_exact_native_parent_facts(parents: dict[str, Any]) -> dict[str, Any]:
         raw = row.get("packet", {}).get("raw", {})
         if "generatedParent" not in raw:
             count(raw)
-    result = copy.deepcopy(parents)
     # An input marker may be unfamiliar literal data, not a reference we own.
     # Emitting a pool could reinterpret it or create a cycle, even without the
     # singleton cleanup. Keep the complete native context literal in that case.
     if existing_source_reference:
+        return {"parents": copy.deepcopy(parents)}
+    result = _project_parent_rows(
+        parents, lambda raw: copy.deepcopy(raw) if "generatedParent" in raw else children(raw))
+    if not shared:
         return {"parents": result}
-    for label, row in result.items():
-        raw = parents[label].get("packet", {}).get("raw", {})
-        if "generatedParent" not in raw:
-            row["packet"]["raw"] = children(raw)
-    context = {"parents": result, **({"nativeSourceFacts": shared} if shared else {})}
-    return _inline_single_use_native_facts(context)
+    return _inline_single_use_native_facts({"parents": result, "nativeSourceFacts": shared})
 
 
 _BRIEF_PROPERTIES = (
@@ -546,13 +568,11 @@ def parent_context_for_stage(parents: dict[str, Any] | list[dict[str, Any]], *, 
     if stage not in {"author", "visual", "vfx"}:
         raise ValueError(f"Unknown parent context stage: {stage}")
     is_list = isinstance(parents, list)
-    result = copy.deepcopy(dict(enumerate(parents)) if is_list else parents)
+    result = _project_parent_rows(dict(enumerate(parents)) if is_list else parents, parent_stat_context)
     briefs: dict[str, Any] = {}
     for label, row in result.items():
         packet = row.get("packet", {})
-        raw = parent_stat_context(packet.get("raw", {}))
-        if "raw" in packet:
-            packet["raw"] = raw
+        raw = packet.get("raw", {})
         item = raw.get("item", {})
         brief = {
             "identity": {key: copy.deepcopy(packet[key]) for key in ("name", "internalName", "sourceMod") if key in packet},
