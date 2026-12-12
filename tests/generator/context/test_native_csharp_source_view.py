@@ -752,3 +752,33 @@ def test_conflicting_graph_or_line_evidence_keeps_whole_method_and_original_loca
     source, linked = native_csharp_source_for_llm(reference, calls)
     assert source["nativeCSharpSource"]["records"][0]["code"] == record["code"]
     assert linked[0]["sourceLocation"]["statement"]["locations"] == [record["locations"][0]]
+
+
+@pytest.mark.parametrize("record_limits,duplicate_gap", [(False, False), (True, False), (False, True)])
+def test_verified_whole_method_resolves_only_its_il_projection_budget(record_limits, duplicate_gap):
+    parent = _parent()
+    reference, _ = _parts(parent)
+    parent["directProjectileRaw"].pop("referencedProjectiles")
+    graph = reference["motion"]["programs"][0]
+    cert = {key: graph[key] for key in ("method", "sourceModuleVersionId", "sourceMethodSha256")}
+    reason = "connected_source_dependency_count_bound:193>192"
+    graph.clear()
+    graph.update(cert, metadataToken=0x06000064, coverage="unknown", unresolved=reason)
+    record = reference["nativeCSharpSource"]["records"][0]
+    record["metadataToken"] = 0x06000064
+    if record_limits:
+        record["unresolved"] = ["exceptional execution not evaluated"]
+    if duplicate_gap:
+        reference["motion"]["programs"].append({**graph, "metadataToken": 0x06000065})
+    echo = f"motion_source:{cert['method']}:{reason}"
+    reference["coverage"]["unresolved"].append(echo)
+    before = copy.deepcopy(parent)
+    request, _, _ = build_initial_author_request(parent, {}, "budget-coverage", model_name="offline")
+    dossier = expand_native_source_references(request_dossier(request))
+    profile = dossier["parents"]["A"]["packet"]["raw"]["directProjectile"]
+    source = unpack_attack_tables(profile["attackReference"])
+    assert "runtime execution unknown" in source["coverage"]["unresolved"]
+    assert (echo in source["coverage"]["unresolved"]) is (record_limits or duplicate_gap)
+    assert ("graphCapture" in source["motion"]["programs"][0]) is record_limits
+    assert source["nativeCSharpSource"]["records"][0]["code"] == record["code"]
+    assert parent == before

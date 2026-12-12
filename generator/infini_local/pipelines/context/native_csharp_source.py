@@ -108,7 +108,7 @@ def native_csharp_source_for_llm(reference: dict[str, Any], source_calls: list[d
         # Use the real stage/exact-sharing owner, rather than summing duplicate
         # graph costs. This already-captured packet cannot re-enter compaction.
         compact, linked = _compact_model_view(reference, selection, source_calls, bindings, predicates)
-        packed = pack_attack_tables(project_attack_behavior(compact))
+        packed = pack_attack_tables(project_attack_behavior(compact), owned=True)
         profile = {"attackReference": packed}
         if source_calls is not None:
             profile["referencedProjectiles"] = {"source": "native_single_hop_projectile_references", "version": 1,

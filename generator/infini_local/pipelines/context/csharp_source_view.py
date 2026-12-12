@@ -21,7 +21,7 @@ SOURCE_READING = (
     "A whole_method record retains all its source branches; identity_specialized_method retains the producer-proven identity paths with explicit identitySpecialization limits; conditional_ast_regions retains only the "
     "producer-certified closed regions and their explicit entry/coverage limits. Source calls/hooks and "
     "enclosing flow are not evaluated. Record coverage, entry limits and unresolveds remain here; "
-    "graphCapture failures stay unknown; other limits and proof receipts remain in raw diagnostics. The view does not prove "
+    "Uncovered graphCapture failures stay unknown; raw reader limits superseded by verified source stay in diagnostics. The view does not prove "
     "effects of unshown callees/property accessors, behavior under native detours/global aliases, or "
     "caller identity preservation. sourceLocation binds requiredPredicates IDs to certified IL/source "
     "locations; unavailable mappings remain unknown, never true conditions or guaranteed spawns."
@@ -178,6 +178,24 @@ def _model_source_record(record: dict[str, Any]) -> dict[str, Any]:
                         for guard in record.get("entryGuards", [])]}
 
 
+_IL_PROJECTION_BUDGET = re.compile(
+    r"connected_source_(?:dependency_count|expression_work)_bound:[0-9]+>[0-9]+\Z")
+
+
+def _resolved_il_budget(graph: Any, record: dict[str, Any]) -> str | None:
+    """The one graph reader hit a bound; a complete independent read has the code."""
+    if (not isinstance(graph, dict)
+            or set(graph) - {"identitySelected"} != {*_CERT, "metadataToken", "coverage", "unresolved"}
+            or graph.get("coverage") != "unknown"
+            or _definition(graph) is None or _definition(graph) != _definition(record)
+            or record.get("coverage") not in {"whole_method", "identity_specialized_method"}
+            or record.get("coverage") == "identity_specialized_method" and "identitySelected" not in graph
+            or record.get("entryGuards") != [] or record.get("unresolved") != []):
+        return None
+    reason = graph["unresolved"]
+    return reason if isinstance(reason, str) and _IL_PROJECTION_BUDGET.fullmatch(reason) else None
+
+
 def _compact_model_view(reference: dict[str, Any], records: dict[str, dict[str, Any]],
                         calls: list[dict[str, Any]] | None, bindings: dict[int, str], predicates: dict
                         ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
@@ -187,6 +205,7 @@ def _compact_model_view(reference: dict[str, Any], records: dict[str, dict[str, 
     same Python object, and an unselected path must still retain its graph.
     """
     ids = {identity: f"s{index}" for index, identity in enumerate(records)}
+    by_delivery_id = {ids[identity]: record for identity, record in records.items()}
     replacements: dict[Any, Any] = {}
     for identity, record in records.items():
         for path in record["graphPaths"]:
@@ -198,6 +217,9 @@ def _compact_model_view(reference: dict[str, Any], records: dict[str, dict[str, 
     def visit(value: Any, branch: dict | str | None = None) -> Any:
         if isinstance(branch, str):
             diagnostic = _identity_failure_capture(value, selected_key="identitySelected")
+            if _resolved_il_budget(value, by_delivery_id[branch]):
+                diagnostic.pop("coverage", None)
+                diagnostic.pop("unresolved", None)
             return {"nativeCSharpSourceRef": branch,
                     **({"graphCapture": diagnostic} if diagnostic else {})}
         if isinstance(value, dict):
@@ -213,6 +235,29 @@ def _compact_model_view(reference: dict[str, Any], records: dict[str, dict[str, 
     out = {key: visit(child, replacements.get(key)) for key, child in reference.items() if key != "nativeCSharpSource"}
     if not records:
         return out, copy.deepcopy(calls)
+    # The producer's top-level motion_source gaps echo individual failed
+    # programs. Drop the exact echo only when every matching program has the
+    # independently verified body; unrelated refusals remain visible.
+    raw_motion = reference.get("motion")
+    programs = raw_motion.get("programs") if isinstance(raw_motion, dict) else None
+    coverage = out.get("coverage")
+    if isinstance(programs, list) and isinstance(coverage, dict) and isinstance(coverage.get("unresolved"), list):
+        resolved, remaining = set(), set()
+        for index, graph in enumerate(programs):
+            if not isinstance(graph, dict) or graph.get("coverage") != "unknown":
+                continue
+            method, reason = graph.get("method"), graph.get("unresolved")
+            if not isinstance(method, str) or not isinstance(reason, str) or not _IL_PROJECTION_BUDGET.fullmatch(reason):
+                continue
+            gap = f"motion_source:{method}:{reason}"
+            identifier = replacements.get("motion", {}).get("programs", {}).get(index)
+            if isinstance(identifier, str) and _resolved_il_budget(graph, by_delivery_id[identifier]):
+                resolved.add(gap)
+            else:
+                remaining.add(gap)
+        resolved.difference_update(remaining)
+        if resolved:
+            coverage["unresolved"] = [gap for gap in coverage["unresolved"] if not isinstance(gap, str) or gap not in resolved]
     out["nativeCSharpSourceReading"] = SOURCE_READING
     out["nativeCSharpSource"] = {"source": _MODEL_SOURCE, "version": 1, "scope": _MODEL_SCOPE,
         "unresolved": copy.deepcopy(reference["nativeCSharpSource"]["unresolved"]),

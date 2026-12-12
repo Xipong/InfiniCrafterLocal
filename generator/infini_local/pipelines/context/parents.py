@@ -380,7 +380,7 @@ def _compact_attack_source(reference: dict[str, Any], references: Any, *,
             prepared.clear()
         if has_mechanics:
             selected = _present_replaced_identity_selections(original, reference)
-    result = (prepared[0] if prepared else pack_attack_tables(project_attack_behavior(reference)), linked_calls, selected)
+    result = (prepared[0] if prepared else pack_attack_tables(project_attack_behavior(reference), owned=True), linked_calls, selected)
     if key is not None:
         try:
             memo[key] = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
