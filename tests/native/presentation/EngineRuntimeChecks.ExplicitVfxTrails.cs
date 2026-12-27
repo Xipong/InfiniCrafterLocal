@@ -65,7 +65,7 @@ internal static partial class EngineRuntimeChecks
             var capture=typeof(InfiniVfxRuntime).GetMethod("CaptureTrailPose",BindingFlags.Static|BindingFlags.NonPublic)!;
             var projectile=new Projectile{rotation=0,scale=1,spriteDirection=1,gfxOffY=2};
             var selected=new SpritePresentationSelection("test",null,null,TextureLocalPose:true);
-            VfxTrailPose Capture()=>(VfxTrailPose)capture.Invoke(null,new object?[]{pixel,projectile,null,selected,1f})!;
+            VfxTrailPose Capture()=>(VfxTrailPose)capture.Invoke(null,new object?[]{pixel,projectile,null,selected,stamp})!;
             VfxTrailPose old=Capture();projectile.rotation=MathF.PI/2;projectile.scale=2;projectile.spriteDirection=-1;projectile.gfxOffY=6;VfxTrailPose current=Capture();
             var h=new[]{new VfxTrailSample(100,new Vector2(40,60),current),new VfxTrailSample(99,new Vector2(60,60),old)};
             int first=count();Draw(stamp,h,current);Equal(first+2,count(),"sampled stamps have actual recorded poses");

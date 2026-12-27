@@ -1,7 +1,9 @@
 #nullable enable
 using System;
 using InfiniCrafterLocal.Common.Models;
+using InfiniCrafterLocal.Common.VFX;
 using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
 using Terraria;
 
 namespace InfiniCrafterLocal.Content.Projectiles;
@@ -75,35 +77,27 @@ public sealed partial class GeneratedProjectile
         if (!_configured || _entity?.Aim is null) return false;
         axis = MotionAxis(Owner(), publish: false); return true;
     }
-    internal static Vector2 MotionSpriteOrigin(RuntimeEntitySpec entity, SpritePresentationSelection selected,
-        int width, int height, float scale, Microsoft.Xna.Framework.Graphics.SpriteEffects effects,
-        float drawRotation, Vector2 axis)
+    internal Vector2 MotionSpriteOrigin(SpritePresentationSelection selected,
+        int width, int height, float scale, SpriteEffects effects, float drawRotation)
     {
-        var anchor = MotionSpriteAnchor(entity, selected, drawRotation, effects, axis);
-        return anchor?.Origin(width, height, scale, effects)
-            ?? new Vector2(width * .5f, height * .5f);
-    }
-    internal static InfiniCrafterLocal.Common.VFX.InfiniVfxSpriteAnchor? MotionSpriteAnchor(RuntimeEntitySpec entity,
-        SpritePresentationSelection selected, float drawRotation, Microsoft.Xna.Framework.Graphics.SpriteEffects effects, Vector2 axis)
-    {
-        if (selected.TextureLocalPose) return null;
-        if (entity.Attachment is not { Anchor: "front_hand" } attachment) return null;
+        // A tile hit can latch return after AI. Keep the impact frame's pivot
+        // until the first return update, even for windows with only a phase.
+        bool returning = _returning && _returnAge <= _age;
+        if (selected.TextureLocalPose || _entity?.Attachment is not { Anchor: "front_hand" } attachment
+            || !MotionWindowActive(attachment.Window, _age, _released, returning, _releaseAge, _returnAge))
+            return new Vector2(width * .5f, height * .5f);
         var grip = selected.Grip ?? throw new InvalidOperationException("front-hand body requires selected authored grip");
         grip.Validate();
+        Vector2 axis = MotionAxis(Owner(), publish: false);
         Vector2 offset = axis * attachment.AxisOffsetPx + axis.RotatedBy(MathHelper.PiOver2) * attachment.NormalOffsetPx;
         Vector2 local = offset.RotatedBy(-drawRotation);
-        if ((effects & Microsoft.Xna.Framework.Graphics.SpriteEffects.FlipHorizontally) != 0) local.X = -local.X;
-        if ((effects & Microsoft.Xna.Framework.Graphics.SpriteEffects.FlipVertically) != 0) local.Y = -local.Y;
+        if ((effects & SpriteEffects.FlipHorizontally) != 0) local.X = -local.X;
+        if ((effects & SpriteEffects.FlipVertically) != 0) local.Y = -local.Y;
         // Reuse the immutable sprite-anchor kernel even for a normal offset and
         // independently rotated body. This exact anchor can be frozen by VFX.
         // Reach is real rigid-body translation and is never canceled here.
-        return new((float)grip.NormalizedX, (float)grip.NormalizedY,
+        var anchor = new InfiniVfxSpriteAnchor((float)grip.NormalizedX, (float)grip.NormalizedY,
             local.ToRotation() * (180f / MathHelper.Pi), local.Length());
+        return anchor.Origin(width, height, scale, effects);
     }
-
-    internal bool HasFrontHandAttachment => _entity?.Attachment is { Anchor: "front_hand" } a && MotionWindowActive(a.Window);
-    internal Vector2 FrontHandAttachmentOffset => _entity?.Attachment is { } a
-        ? MotionAxis(Owner(), publish: false) * a.AxisOffsetPx
-            + MotionAxis(Owner(), publish: false).RotatedBy(MathHelper.PiOver2) * a.NormalOffsetPx
-        : Vector2.Zero;
 }

@@ -75,9 +75,8 @@ internal static partial class EngineRuntimeChecks
             for(int i=0;i<8;i++) host.AI();
             Vector2 hand=owner.GetFrontHandPosition(owner.compositeFrontArm.stretch,owner.compositeFrontArm.rotation);
             AssertVfxNear(hand+new Vector2(40,0),body.Center,"authored peak reach32 plus static attachment8 remains physical");
-            var entity=data.RuntimeProgram.TryGetEntity(data.RuntimeProgram.PrimaryEntityId)!;
             var selected=new SpritePresentationSelection("synthetic",64,0,new ItemGripSpec { NormalizedX=.1875,NormalizedY=.5 });
-            Vector2 origin=GeneratedProjectile.MotionSpriteOrigin(entity,selected,64,64,1,SpriteEffects.None,0,Vector2.UnitX);
+            Vector2 origin=host.MotionSpriteOrigin(selected,64,64,1,SpriteEffects.None,0);
             Vector2 displayedGrip=body.Center+new Vector2(12,32)-origin;
             AssertVfxNear(hand+new Vector2(32,0),displayedGrip,"sprite projection cancels static offset only, never author's reach");
         });

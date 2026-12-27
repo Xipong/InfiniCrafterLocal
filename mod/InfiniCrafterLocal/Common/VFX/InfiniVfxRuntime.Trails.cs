@@ -13,6 +13,7 @@ internal readonly record struct VfxTrailPose(float Rotation,Vector2 Scale,Sprite
 internal readonly record struct VfxTrailSample(ulong Tick,Vector2 Position,VfxTrailPose? Pose);
 public sealed partial class InfiniVfxState
 {
+    internal ulong LastTrailUpdate = ulong.MaxValue;
     internal readonly Dictionary<string,List<VfxTrailSample>> TrailHistory=new(StringComparer.Ordinal);
 }
 public static partial class InfiniVfxRuntime
@@ -26,8 +27,10 @@ public static partial class InfiniVfxRuntime
         } else selected=SpritePresentation.Resolve(data,entityId,texture.Source);
         return string.IsNullOrEmpty(selected.Path)?null:InfiniDetachedVfxSystem.MaterialTexture(selected.Path,texture.Source=="library"?texture.AssetId:null);
     }
-    private static VfxTrailPose? CaptureTrailPose(Texture2D texture,Projectile projectile,RuntimeEntitySpec? entity,SpritePresentationSelection selected,float scale)
+    private static VfxTrailPose? CaptureTrailPose(Texture2D texture,Projectile projectile,RuntimeEntitySpec? entity,
+        SpritePresentationSelection selected,VfxHistoryTrailSpec trail)
     {
+        float scale=trail.Scale!.Value;
         if(scale<=0)return null;
         if(!selected.TextureLocalPose&&(!selected.RenderSizePx.HasValue||!selected.ForwardAngleDegrees.HasValue))return null;
         SpriteEffects effects=projectile.spriteDirection<0?SpriteEffects.FlipHorizontally:SpriteEffects.None;
@@ -35,10 +38,13 @@ public static partial class InfiniVfxRuntime
         float bodyScale=selected.TextureLocalPose?projectile.scale:GeneratedProjectile.BodyDrawScale(entity,projectile.scale);
         float drawScale=bodyScale*scale*selected.FrameScale(texture.Width,texture.Height);
         if(!float.IsFinite(drawScale)||drawScale<=0)return null;
-        Vector2 axis=projectile.ModProjectile is GeneratedProjectile generated&&generated.TryGetMotionPresentationAxis(out var motionAxis)
-            ?motionAxis:projectile.velocity.SafeNormalize(Vector2.UnitX);
-        Vector2 origin=entity is null?new Vector2(texture.Width*.5f,texture.Height*.5f)
-            :GeneratedProjectile.MotionSpriteOrigin(entity,selected,texture.Width,texture.Height,drawScale,effects,rotation,axis);
+        // Only a copy of the actual body shares its hand pivot. An independently
+        // selected item texture can be valid even when it declares no grip.
+        string source=trail.Texture!.Source;
+        bool bodyCopy=source=="entity" || source=="item" && entity?.Visual.AssetMode=="reuse_item_icon";
+        Vector2 origin=bodyCopy && projectile.ModProjectile is GeneratedProjectile generated
+            ? generated.MotionSpriteOrigin(selected,texture.Width,texture.Height,drawScale,effects,rotation)
+            : new Vector2(texture.Width*.5f,texture.Height*.5f);
         return new(rotation,new Vector2(drawScale),effects,projectile.gfxOffY,origin);
     }
     internal static bool TryExplicitTrailTip(Projectile projectile,GeneratedItemData data,string entityId,out Vector2 tip)
@@ -54,19 +60,23 @@ public static partial class InfiniVfxRuntime
         }
         tip=ForwardTip(projectile,data,entityId);return float.IsFinite(tip.X)&&float.IsFinite(tip.Y);
     }
-    private static void CaptureExplicitTrails(Projectile projectile,GeneratedItemData data,string entityId,InfiniVfxState state)
+    internal static void CaptureExplicitTrails(Projectile projectile,GeneratedItemData data,string entityId,
+        VfxManifestSpec manifest,InfiniVfxState state)
     {
         ulong now=Main.GameUpdateCount;
-        foreach(var slot in data.VfxManifest.Slots) {
+        if(Main.dedServ||manifest is null||!manifest.HasSlots||state.LastTrailUpdate==now)return;
+        state.LastTrailUpdate=now;
+        foreach(var slot in manifest.Slots) {
             if(slot.EntityId!=entityId||slot.Trail is not {} trail)continue;
             if(!state.TrailHistory.TryGetValue(slot.Id,out var history))state.TrailHistory[slot.Id]=history=new();
-            history.RemoveAll(s=>now<s.Tick||now-s.Tick>=32);
-            if(history.Count>0&&history[0].Tick==now)continue;
+            for(int i=history.Count-1;i>=0;i--)
+                if(now<history[i].Tick||now-history[i].Tick>=32)history.RemoveAt(i);
             Vector2 position=projectile.Center;
             if(trail.Source=="tip"&&!TryExplicitTrailTip(projectile,data,entityId,out position))continue;
             VfxTrailPose? pose=null;
-            if(trail.Draw=="sprites"&&TrailTexture(data,entityId,trail,out var selected) is {} texture)
-                pose=CaptureTrailPose(texture,projectile,data.RuntimeProgram.TryGetEntity(entityId),selected,trail.Scale!.Value);
+            // Both sprite modes queue a cold texture. Only sampled copies freeze a pose.
+            if(trail.Draw=="sprites"&&TrailTexture(data,entityId,trail,out var selected) is {} texture&&trail.Pose=="sampled")
+                pose=CaptureTrailPose(texture,projectile,data.RuntimeProgram.TryGetEntity(entityId),selected,trail);
             if(history.Count==32)history.RemoveAt(history.Count-1);
             history.Insert(0,new(now,position,pose));
         }
@@ -78,7 +88,7 @@ public static partial class InfiniVfxRuntime
         Texture2D? texture=null;VfxTrailPose? pose=null;
         if(trail.Draw=="sprites") {
             texture=TrailTexture(data,entityId,trail,out var selected);if(texture is null)return;
-            if(trail.Pose=="current")pose=CaptureTrailPose(texture,projectile,data.RuntimeProgram.TryGetEntity(entityId),selected,trail.Scale!.Value);
+            if(trail.Pose=="current")pose=CaptureTrailPose(texture,projectile,data.RuntimeProgram.TryGetEntity(entityId),selected,trail);
         }
         var budgetState=state;
         DrawExplicitTrailSamples(pixel,texture,history,trail,slot.Blend!,Main.GameUpdateCount,pose,()=>SpendDraw(manifest,ref budgetState,1));
