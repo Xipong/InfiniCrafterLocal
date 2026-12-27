@@ -13,7 +13,7 @@ from infini_local.core.item_identity_tools import name_of, stable_hash
 from infini_local.core.json_debug import bounded_json_dumps
 from infini_local.core.llm_config import USE_LLM
 from infini_local.core.llm_json_tools import parse_first_valid_llm_json, parse_llm_json_with_syntax_fix
-from infini_local.core.llm_prompt_cache import with_instruction_segments
+from infini_local.core.llm_prompt_cache import PROMPT_CACHE_METADATA_KEY, instruction_segment_index, with_instruction_segments
 from infini_local.core.llm_stage_messages import (
     generation_art_direction,
     stage_accounting,
@@ -49,7 +49,8 @@ from infini_local.pipelines.author.item_contract import (
     project_provider_author_item_to_local,
 )
 from infini_local.pipelines.author.prompt import (
-    build_llm_author_payload,
+    author_instruction_text,
+    build_llm_author_case,
     realization_execution_truth_for_llm,
     runtime_units_for_llm,
     sharp_engine_fn_catalog_for_llm,
@@ -75,10 +76,6 @@ from infini_local.storage.trace_tools import trace_message_summary
 # Diagnostic threshold only; never an admission limit or a truncation target.
 AUTHOR_CONTEXT_WARN_CHARS = 350_000
 
-_AUTHOR_CACHE_PREFIX_KEYS = (
-    "priorityHeader", "runtimeProgramInvariants",
-    "runtimeCapabilityContract", "requiredJsonShape",
-)
 _REPAIR_CACHE_PREFIX_KEYS = ("schema", "task", "rules", "runtimeVersions", "runtimeExecutionTruth")
 
 
@@ -133,10 +130,13 @@ def build_initial_author_request(
     *,
     model_name: str | None = None,
 ) -> tuple[dict[str, Any], str, str]:
-    payload = build_llm_author_payload(a, b, key)
+    instructions = author_instruction_text()
+    case = json.dumps(build_llm_author_case(a, b, key), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     selected_model = model_name or resolve_llm_model()
     system = _AUTHOR_SYSTEM + _item_language_instruction() + llm_reasoning_system_suffix(selected_model)
-    user_content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    # The combined dossier is a diagnostic view of the same two JSON objects,
+    # not a second serialization of the complete outgoing request.
+    user_content = instructions[:-1] + "," + case[1:]
     if len(user_content) >= AUTHOR_CONTEXT_WARN_CHARS:
         log_event("warn", f"Author context is {len(user_content)} characters (warning threshold {AUTHOR_CONTEXT_WARN_CHARS}); continuing without truncation", {
             "stage": "author", "contextChars": len(user_content),
@@ -146,7 +146,8 @@ def build_initial_author_request(
         "model": selected_model,
         "messages": [
             stage_chat_message("system", "item_author_contract", system),
-            stage_chat_message("user", "recipe_context", user_content),
+            {**stage_chat_message("user", "recipe_context", instructions), "role": "developer"},
+            stage_chat_message("user", "recipe_context", case),
         ],
         "temperature": env_float("INFINI_LLM_TEMPERATURE", float(GENERATION_DEFAULTS["INFINI_LLM_TEMPERATURE"]), lo=0.0, hi=1.2),
         "response_format": llm_json_response_format(
@@ -159,7 +160,8 @@ def build_initial_author_request(
     request = apply_llm_common_options(request, model_name=selected_model)
     system += provider_nullable_transport_rule(request.get("response_format"))
     request["messages"][0]["content"] = system
-    request = with_instruction_segments(request, payload, _AUTHOR_CACHE_PREFIX_KEYS)
+    request[PROMPT_CACHE_METADATA_KEY] = {"instructionMessageIndex": 1}
+    instruction_segment_index(request)
     return request, user_content, system
 
 

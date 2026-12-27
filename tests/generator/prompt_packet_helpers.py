@@ -88,8 +88,31 @@ def expand_native_source_references(dossier: dict[str, Any]) -> dict[str, Any]:
                 pieces.append(dossier["nativeSourceText"][index])
         return "".join(pieces)
 
+    notation = dossier.get("parentContextNotation")
+    notation = notation if isinstance(notation, dict) else {}
+
     def expand(value: Any, active: tuple[int, ...] = ()) -> Any:
+        if value is notation:
+            return copy.deepcopy(value)
         if isinstance(value, dict):
+            if set(value) == {"byILBlock"} and "byILBlock" in notation:
+                restored = {}
+                for block, *instructions in value["byILBlock"]:
+                    assert type(block) is int and block >= 0 and instructions
+                    for identity, opcode, operand, *inputs in instructions:
+                        assert isinstance(identity, str) and identity not in restored
+                        restored[identity] = [opcode, expand(operand, active), inputs, block]
+                return restored
+            if set(value) == {"conditionRuns"} and "conditionRuns" in notation:
+                restored = []
+                for run in value["conditionRuns"]:
+                    if set(run) == {"sourceSameAs"}:
+                        restored.append(expand(run, active))
+                    else:
+                        assert set(run) == {"requiredArm", "conditions"} and run["conditions"]
+                        restored.extend({"condition": c, "requiredArm": run["requiredArm"]}
+                                        for c in run["conditions"])
+                return restored
             if set(value) == {"sourceSameAs"}:
                 index = value["sourceSameAs"]
                 assert type(index) is int and 0 <= index < len(dossier["nativeSourceFacts"])
@@ -108,7 +131,19 @@ def expand_native_source_references(dossier: dict[str, Any]) -> dict[str, Any]:
                     result[key] = expand(child, active)
             return result
         if isinstance(value, list):
-            return [expand(child, active) for child in value]
+            if "unknownMotionSites" not in notation:
+                return [expand(child, active) for child in value]
+            expanded = []
+            for row in value:
+                if isinstance(row, dict) and "unknownMotionSites" in row:
+                    assert set(row) == {"prefix", "coverage", "unknownMotionSites"} and row["coverage"] == "unknown"
+                    for program, offset in row["unknownMotionSites"]:
+                        expanded.append({"sourcePath": f"{row['prefix']}[{program}].graphCapture",
+                                         "value": {"coverage": row["coverage"],
+                                                   "unresolved": f"effect_source_site@{offset}:effect_source_site_count_bound"}})
+                else:
+                    expanded.append(expand(row, active))
+            return expanded
         return copy.deepcopy(value)
     return expand(dossier)
 

@@ -68,9 +68,8 @@ def _include(row: dict[str, Any]) -> bool | None:
 
 def select_gameplay_roots(program: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Keep a literal, dependency-closed source slice; report every omitted class."""
-    source = copy.deepcopy(program)
     try:
-        obs, deps, predicates = source["observations"], source["dependencies"], source["predicates"]
+        obs, deps, predicates = program["observations"], program["dependencies"], program["predicates"]
         if not isinstance(obs, list) or not isinstance(deps, dict) or not isinstance(predicates, list):
             raise ValueError("unknown_program_shape")
         if any(not isinstance(row, dict) for row in obs + predicates):
@@ -100,10 +99,11 @@ def select_gameplay_roots(program: dict[str, Any]) -> tuple[dict[str, Any], dict
                 needed_d |= d
                 needed_b |= b
                 done_b.add(key)
-        out = copy.deepcopy(source)
-        out["observations"] = selected
-        out["dependencies"] = {k: v for k, v in deps.items() if k in needed_d}
-        out["predicates"] = [row for row in predicates if row["id"] in needed_b]
+        # No analysis step writes to the input. Detach only the surviving
+        # closure, not the rejected rows and then a second whole graph.
+        out = copy.deepcopy({**program, "observations": selected,
+            "dependencies": {k: v for k, v in deps.items() if k in needed_d},
+            "predicates": [row for row in predicates if row["id"] in needed_b]})
         omitted = [row for row, decision in zip(obs, decisions) if decision is False]
         return out, {
             "mode": "gameplay_roots_with_source_closure",
@@ -117,7 +117,7 @@ def select_gameplay_roots(program: dict[str, Any]) -> tuple[dict[str, Any], dict
     except (ValueError, KeyError, TypeError):
         # Unsupported shapes keep their already allowlisted, bounded program,
         # never a raw producer dump. Unknowns are not silently discarded.
-        return source, {"mode": "all_allowlisted_roots", "unresolved": "gameplay_selection_unavailable"}
+        return copy.deepcopy(program), {"mode": "all_allowlisted_roots", "unresolved": "gameplay_selection_unavailable"}
 
 
 def _identity_unresolved(value: Any) -> dict[str, Any]:

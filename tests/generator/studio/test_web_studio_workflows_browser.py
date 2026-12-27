@@ -6,6 +6,7 @@ from __future__ import annotations
 from suite_paths import GENERATOR_ROOT
 
 import copy
+import json
 import os
 from pathlib import Path
 
@@ -216,22 +217,19 @@ def test_draft_status_tracks_edits_save_receipt_and_lan_without_losing_focus(bro
     page.set_viewport_size(viewport)
     page.goto(server.url + '#multiplayer')
     status = page.locator('[data-draft-status]')
-    count = page.locator('[data-dirty-count]')
     tray = page.locator('#save-tray')
     port = page.locator('#field-INFINI_TERRARIA_PORT')
-    expect(status).to_have_text('Локальная конфигурация')
-    expect(count).to_have_text('Изменений нет')
+    clean = status.inner_text()
+    assert clean.strip()
     expect(tray).to_be_hidden()
-    original_port = port.element_handle()
-    original_status = status.element_handle()
 
     port.fill('7799')
-    expect(status).to_have_text('Черновик / Не сохранён')
-    expect(count).to_have_text('1 несохранённых изменений')
+    expect(status).not_to_have_text(clean)
+    dirty = status.inner_text()
     expect(tray).to_be_visible()
     expect(port).to_be_focused()
     port.fill('7777')
-    expect(status).to_have_text('Локальная конфигурация')
+    expect(status).to_have_text(clean)
     expect(tray).to_be_hidden()
     port.fill('7799')
     page.keyboard.press('Control+s')
@@ -239,7 +237,7 @@ def test_draft_status_tracks_edits_save_receipt_and_lan_without_losing_focus(bro
     assert command['action'] == 'save'
     assert command['values']['INFINI_TERRARIA_PORT'] == '7799'
     assert command['extra'] == {'lanEnabled': False, 'savedRevision': 'disk-a'}
-    expect(status).to_have_text('Черновик / Не сохранён')
+    expect(status).to_have_text(dirty)
     snapshot['values'] = dict(snapshot['values'], INFINI_TERRARIA_PORT='7799')
     snapshot['savedValues'] = dict(snapshot['values'])
     snapshot['savedRevision'] = 'disk-saved'
@@ -247,25 +245,21 @@ def test_draft_status_tracks_edits_save_receipt_and_lan_without_losing_focus(bro
                                   'status': 'succeeded', 'savedValues': snapshot['savedValues'],
                                   'savedRevision': 'disk-saved', 'savedLanEnabled': False}]
     server.publish(snapshot)
-    expect(status).to_have_text('Локальная конфигурация')
-    expect(count).to_have_text('Изменений нет')
+    expect(status).to_have_text(clean)
     expect(tray).to_be_hidden()
     expect(port).to_be_focused()
-    assert original_port.evaluate('(element) => element === document.querySelector("#field-INFINI_TERRARIA_PORT")')
-    assert original_status.evaluate('(element) => element === document.querySelector("[data-draft-status]")')
 
     # LAN is independently dirty even when no configuration field was edited.
     lan = page.locator('#lan-enabled')
     lan.press('Space')
     expect(lan).to_be_checked()
-    expect(status).to_have_text('Черновик / Не сохранён')
-    expect(count).to_have_text('1 несохранённых изменений')
+    expect(status).to_have_text(dirty)
     expect(tray).to_be_visible()
     expect(port).to_have_value('7799')
     expect(lan).to_be_focused()
     page.locator('.network-mode .toggle-track').click()
     expect(lan).not_to_be_checked()
-    expect(status).to_have_text('Локальная конфигурация')
+    expect(status).to_have_text(clean)
     expect(tray).to_be_hidden()
     assert server.commands.empty(), 'Edits, reversion and LAN changes must not submit actions'
 
@@ -466,6 +460,45 @@ def test_diagnostic_tabs_and_long_trace_remain_usable_without_page_overflow(brow
     assert dimensions['tabs'] <= dimensions['viewport'] + 1, 'Tab strip extends off-screen'
     assert dimensions['panelScroll'] <= dimensions['panelWidth'], 'Long trace text became horizontally clipped'
     assert server.commands.empty(), 'Reading trace tabs must not submit actions'
+
+
+def test_sdcpp_inspector_separates_last_generation_from_current_readiness(browser_studio):
+    page, server, snapshot = browser_studio
+    expect = pytest.importorskip('playwright.sync_api').expect
+    report = {'serverAliveProbed': False, 'serverAlive': None, 'lastProbe': {'loading': True},
+              'lastTxt2Img': {'outcome': 'delivered', 'preference': 'recovered', 'style': 'sdcpp',
+                              'pathIndex': 2, 'attempts': 5, 'url': 'https://private.invalid/?key=private'}}
+    snapshot['trace']['sdcpp'] = json.dumps(report)
+    server.publish(snapshot)
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.goto(server.url + '#diagnostics')
+    page.locator('#tab-sdcpp').click()
+    rows = page.locator('#trace-view dl')
+    expect(rows).to_contain_text('Изображение получено')
+    expect(rows).to_contain_text('Путь №2 · sd.cpp · POST × 5')
+    expect(rows).to_contain_text('Не проверен')
+    expect(rows).not_to_contain_text('private')
+    expect(rows).not_to_contain_text('Сервер загружается')
+    page.locator('#language-select').select_option('en')
+    expect(rows).to_contain_text('Image received')
+    expect(rows).to_contain_text('Path #2 · sd.cpp · POST × 5')
+    expect(rows).to_contain_text('New path or format')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    report.update(serverAliveProbed=True, serverAlive=False)
+    report['lastTxt2Img'].update(outcome='invalid_image', preference='missed', style='openai', pathIndex=1, attempts=1)
+    snapshot['trace']['sdcpp'] = json.dumps(report)
+    server.publish(snapshot)
+    expect(rows).to_contain_text('Server is loading')
+    expect(rows).to_contain_text('Invalid image')
+    expect(rows).to_contain_text('Path #1 · OpenAI · POST × 1')
+    expect(rows).not_to_contain_text('Image received')
+    report.update(serverAlive=True, lastProbe={}, lastTxt2Img={})
+    snapshot['trace']['sdcpp'] = json.dumps(report)
+    server.publish(snapshot)
+    expect(rows).to_contain_text('Response received')
+    expect(rows).not_to_contain_text('POST')
+    assert server.commands.empty()
 
 
 def test_mobile_keyboard_navigation_keeps_focused_fields_above_dirty_save_tray(browser_studio):

@@ -259,9 +259,11 @@ def visual_delivery_report(data: dict[str, Any], *, check_backend_config: bool =
     if VISUAL_REQUIRE_ITEM_SPRITE and not item_usable:
         problems.append({"code": "required_item_sprite_missing", "message": "Generated item sprite is required, but no usable processed PNG is present.", "status": item_status, "path": item_path})
 
+    require_item = bool(VISUAL_REQUIRE_ITEM_SPRITE or placed_bindings)
+    entities = _runtime_entities(data)
     slots: list[dict[str, Any]] = [{
-        "role": "item", "entityId": next((str(e.get("id") or "") for e in _runtime_entities(data) if e.get("kind") == "item_body"), ""),
-        "assetMode": "baked_sprite", "required": bool(VISUAL_REQUIRE_ITEM_SPRITE or placed_bindings), "status": item_status,
+        "role": "item", "entityId": next((str(e.get("id") or "") for e in entities if e.get("kind") == "item_body"), ""),
+        "assetMode": "baked_sprite", "required": require_item, "status": item_status,
         "path": item_path, "exists": item_exists, "completePng": item_exists, "usable": item_usable,
         "technicalScore": visual.get("spriteTechnicalScore"),
     }]
@@ -294,13 +296,17 @@ def visual_delivery_report(data: dict[str, Any], *, check_backend_config: bool =
             "technicalScore": visual.get("equipOverlayTechnicalScore"),
         })
 
-    for entity_index, entity in enumerate(_runtime_entities(data)):
-        if entity.get("kind") == "item_body":
-            continue
+    for entity_index, entity in enumerate(entities):
         entity_id = str(entity.get("id") or "")
         raw_entity_visual = entity.get("visual")
         entity_visual = raw_entity_visual if isinstance(raw_entity_visual, dict) else {}
         mode = str(entity_visual.get("assetMode") or "").strip().lower()
+        # Native RuntimeEntityVisualSpec.Normalize checks every baked body even
+        # when VFX never selects it. Check the projection of a ready inventory
+        # icon without adding a separate producer or requiring optional art.
+        is_item_body = entity.get("kind") == "item_body"
+        if is_item_body and (mode != "baked_sprite" or not item_usable):
+            continue
         status = str(entity_visual.get("spriteStatus") or "")
         path = str(entity_visual.get("spritePath") or "")
         exists = _asset_path_exists(path, _assessment=assessment)
@@ -330,11 +336,10 @@ def visual_delivery_report(data: dict[str, Any], *, check_backend_config: bool =
             problems.append({"code": "entity_item_icon_reference_invalid", "entityId": entity_id, "message": f"Runtime entity {entity_id!r} cannot reuse a missing item sprite."})
         elif mode not in {"baked_sprite", "reuse_item_icon", "runtime_geometry", "no_asset"}:
             problems.append({"code": "entity_asset_mode_invalid", "entityId": entity_id, "message": f"Runtime entity {entity_id!r} has no valid authored asset mode."})
+        if is_item_body:
+            continue
         slots.append({"role": "entity:" + entity_id, "entityId": entity_id, "assetMode": mode, "required": required, "status": status, "path": path, "exists": exists, "completePng": exists if path else False, "usable": usable, "technicalScore": entity_visual.get("spriteTechnicalScore")})
 
-    entities_by_id = {str(entity.get("id") or ""): entity for entity in _runtime_entities(data)}
-    raw_manifest = data.get("vfxManifest")
-    manifest = raw_manifest if isinstance(raw_manifest, dict) else {}
     occupied_names = {asset_files.asset_filename_from_path(path).casefold()
                       for path in asset_sync_service.runtime_asset_paths(data, include_vfx_assets=False) if path}
     for asset in (manifest.get("assets") or []) if vfx_report["ok"] else []:
@@ -374,9 +379,7 @@ def visual_delivery_report(data: dict[str, Any], *, check_backend_config: bool =
         ready = bool(producer and producer["usable"]
             and asset_files.asset_filename_from_path(dependency["spritePath"])
                 == asset_files.asset_filename_from_path(producer["path"])
-            and str(dependency["spriteStatus"] or "").strip().lower() in {
-                "generated", "generated_warn_invalid",
-            })
+            and _sprite_status_is_usable(dependency["spriteStatus"]))
         if producer is not None:
             producer["required"] = True
             producer["usable"] = ready
@@ -390,7 +393,7 @@ def visual_delivery_report(data: dict[str, Any], *, check_backend_config: bool =
 
     return {
         "ok": not problems,
-        "requiredItemSprite": bool(VISUAL_REQUIRE_ITEM_SPRITE or placed_bindings),
+        "requiredItemSprite": require_item,
         "equipmentOverlayRequired": bool(overlay_requirement["required"]),
         "requireZImageBackend": bool(VISUAL_REQUIRE_ZIMAGE_BACKEND),
         "imageBackend": IMAGE_BACKEND,

@@ -136,7 +136,7 @@ public sealed partial class GeneratorClient
 
     private static JsonObject InteractionSourceRecord(NativeCSharpDocument document, AstNode excerpt, string coverage)
     {
-        var rendered = RenderOwnedCSharp(excerpt);
+        var rendered = RenderCSharp(excerpt, includeLocations: false);
         string sha = CSharpHash(Encoding.UTF8.GetBytes(rendered.Code));
         var result = MethodSourceIdentity(document.Method);
         result["id"] = "interaction:" + document.Method.Module.ModuleVersionId + ":" + document.Method.MetadataToken + ":" + sha;

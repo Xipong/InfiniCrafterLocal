@@ -254,13 +254,28 @@ def effective_extra_arg_list(cfg: SdcppBackendConfig) -> list[str]:
     return args
 
 
-def server_is_configured(cfg: SdcppBackendConfig, command_template: str = "") -> bool:
-    if command_template:
-        return True
-    if cfg.server_exe and cfg.model:
-        return True
-    # External server already running: URL alone is enough.
-    return bool(cfg.server_url)
+def server_is_configured(cfg: SdcppBackendConfig, *, autostart: bool) -> bool:
+    if autostart and not (cfg.server_exe and cfg.model):
+        return False
+    try:
+        parts = urlsplit(cfg.server_url)
+        return bool(parts.scheme in {"http", "https"} and parts.hostname and parts.port != 0)
+    except ValueError:
+        return False
+
+
+def diagnostic_url(url: str) -> str:
+    """Show only the service origin and recognized public probe paths."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host:
+            host = "[" + host + "]"
+        authority = host + (":" + str(parts.port) if parts.port else "")
+        safe_path = parts.path if parts.path in {"", "/", "/health", "/sdapi/v1/sd-models"} else "/[redacted]"
+        return urlunsplit((parts.scheme, authority, safe_path, "", ""))[:256]
+    except ValueError:
+        return ""
 
 
 def server_is_alive(server_url: str, health_paths: list[str], timeout: int = 2, *, observation: dict[str, Any] | None = None) -> bool:
@@ -273,6 +288,8 @@ def server_is_alive(server_url: str, health_paths: list[str], timeout: int = 2, 
             observation.update(outcome="ready" if alive else "not_ready", attempts=attempts, routes=routes)
         return alive
 
+    if observation is not None:
+        observation.pop("loading", None)
     if not server_url:
         return finish(False)
     for path in health_paths:
@@ -282,16 +299,7 @@ def server_is_alive(server_url: str, health_paths: list[str], timeout: int = 2, 
         del routes[:-3]
         try:
             url = server_url.rstrip("/") + (path if path.startswith("/") else "/" + path)
-            try:
-                parts = urlsplit(url)
-                host = parts.hostname or ""
-                if ":" in host:
-                    host = "[" + host + "]"
-                authority = host + (":" + str(parts.port) if parts.port else "")
-                safe_path = parts.path if parts.path in {"/", "/health", "/sdapi/v1/sd-models"} else "/[redacted]"
-                route["url"] = urlunsplit((parts.scheme, authority, safe_path, "", ""))[:256]
-            except ValueError:
-                pass  # Diagnostics must not alter acceptance by the actual HTTP owner.
+            route["url"] = diagnostic_url(url)
             req = urlrequest.Request(url, headers={"Accept": "application/json,*/*"}, method="GET")
             with urlrequest.urlopen(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", 200))
@@ -306,24 +314,24 @@ def server_is_alive(server_url: str, health_paths: list[str], timeout: int = 2, 
                     parsed = None
                 shape = "empty" if not body else "json_object" if isinstance(parsed, dict) else "json_array" if isinstance(parsed, list) else "text"
                 route.update(bodyShape=shape, outcome="unrecognized_body")
-                if isinstance(parsed, dict) and parsed.get("status") in ("loading", "initializing", "not_ready"):
-                    route["outcome"] = "not_ready"
-                    route["bodyShape"] = "json_status_not_ready"
-                normalized_path = "/" + path.strip("/").lower()
-                if normalized_path == "/sdapi/v1/sd-models":
-                    try:
-                        alive = isinstance(json.loads(body), list)
-                        if alive:
-                            route["outcome"] = "ready"
-                        return finish(alive)
-                    except (TypeError, ValueError):
-                        continue
+                status_text = parsed.get("status") if isinstance(parsed, dict) else None
+                if isinstance(status_text, str) and status_text.strip().lower() in ("loading", "initializing", "not_ready"):
+                    route.update(outcome="not_ready", bodyShape="json_status_not_ready")
+                    if observation is not None:
+                        observation["loading"] = True
+                    return finish(False)
+                if "/" + path.strip("/").lower() == "/sdapi/v1/sd-models":
+                    if isinstance(parsed, list):
+                        route["outcome"] = "ready"
+                        return finish(True)
+                    continue
                 signature = body.lower()
                 if any(token in signature for token in ("stable-diffusion", "stable diffusion", "sd.cpp", "sdapi", "txt2img")):
                     route["outcome"] = "ready"
                     return finish(True)
         except urlerror.HTTPError as error:
-            route.update(httpStatus=int(error.code), outcome="http_error", errorCategory="http_status")
+            with error:
+                route.update(httpStatus=int(error.code), outcome="http_error", errorCategory="http_status")
             continue
         except (urlerror.URLError, TimeoutError, ConnectionError):
             route["errorCategory"] = "transport_error"

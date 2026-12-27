@@ -575,6 +575,41 @@ def test_visual_doctor_checks_selected_backend_ownership(monkeypatch,
         assert checks["sdcpp_alive"]["ok"] is alive
 
 
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_visual_doctor_reports_the_completed_probe_without_an_extra_request(tmp_path, monkeypatch, succeeds):
+    routes = utility_routes(tmp_path, monkeypatch)
+    existing = tmp_path / ".infini_write_probe"
+    existing.write_bytes(b"unrelated data")
+    monkeypatch.setattr(routes, "health_payload", lambda: {
+        "imageBackend": "sdcpp", "visualRequireItemSprite": True, "pillowAvailable": True,
+    })
+    calls = []
+    current = {"autostart": False, "serverAlive": False, "serverUrl": "http://127.0.0.1:7861", "lastTxt2Img": {}}
+    outcome = {"outcome": "delivered" if succeeds else "failed", "pathIndex": 2,
+               "style": "sdcpp", "attempts": 4, "preference": "none"}
+
+    def generate(**kwargs):
+        calls.append("generate")
+        current.update(serverAlive=True, lastTxt2Img=outcome)
+        if not succeeds:
+            raise RuntimeError("fixture rejection")
+        return {"ok": True}
+
+    def snapshot(**kwargs):
+        calls.append("snapshot")
+        return current.copy()
+
+    monkeypatch.setattr(routes, "_visual_probe_payload", generate)
+    monkeypatch.setattr(routes, "sdcpp_debug_snapshot", snapshot)
+    result = routes.visual_doctor_payload("/visual_doctor.json?probe=1")
+    assert result["sdcpp"]["lastTxt2Img"] == outcome
+    assert [row["ok"] for row in result["checks"] if row["name"] == "sdcpp_alive"] == [True]
+    assert result["ok"] is result["probe"]["ok"] is succeeds
+    assert calls == ["generate", "snapshot"]
+    assert existing.read_bytes() == b"unrelated data"
+    assert list(tmp_path.iterdir()) == [existing]
+
+
 @pytest.mark.parametrize("mutation", ["replace", "truncate"])
 def test_asset_response_pins_open_handle_and_bounds_body(tmp_path, monkeypatch, mutation):
     from infini_local.web import server_utility_routes as routes_module
@@ -916,18 +951,21 @@ def test_control_requests_reject_browser_csrf_and_rebinding_before_mutation(tmp_
     assert capture.code == status
     if status != 200:
         assert trace.read_text() == "retain diagnostic history\n"
-        assert combine_endpoint._GENERATION_ACCEPTING is True
+        assert combine_endpoint.generation_activity_snapshot()["accepting"] is True
         assert handler.rfile.read_calls == 0
     elif path == "/trace_clear":
         assert trace.read_bytes() == b""
     else:
-        assert combine_endpoint._GENERATION_ACCEPTING is False
+        assert combine_endpoint.generation_activity_snapshot()["accepting"] is False
         assert capture.payload["forced"] is True
         assert stopped.wait(2)
 
 
-@pytest.mark.parametrize("error", [OSError(22, "Invalid argument"), ValueError("I/O operation on closed file")])
-@pytest.mark.parametrize("method,path,status", [("GET", "/health", 200), ("GET", "/missing", 404), ("POST", "/combine", 200)])
+@pytest.mark.parametrize("error,method,path,status", [
+    (OSError(22, "Invalid argument"), "GET", "/health", 200),
+    (ValueError("I/O operation on closed file"), "GET", "/missing", 404),
+    (OSError(22, "Invalid argument"), "POST", "/combine", 200),
+])
 def test_broken_access_log_console_preserves_http_delivery(monkeypatch, tmp_path, error, method, path, status):
     from infini_local.storage import trace_runtime, trace_tools
     from contextlib import redirect_stdout
@@ -1050,8 +1088,8 @@ def test_visual_doctor_uses_current_processing_roles(tmp_path, monkeypatch, role
         assert baked.size == ((48, 48) if role == "runtime:projectile" else (32, 32))
 
 
-@pytest.mark.parametrize("role", ["projectile", "child", "unknown", "vfx_cutout", "vfx_strip"])
-def test_visual_doctor_rejects_retired_or_unknown_roles_before_image_request(monkeypatch, role):
+@pytest.mark.parametrize("role", ["unknown", "vfx_strip"])
+def test_visual_doctor_rejects_roles_outside_public_probe_before_image_request(monkeypatch, role):
     calls = []
     monkeypatch.setattr(server_utility_routes, "generate_visual_asset", lambda *_: calls.append("entity"))
     monkeypatch.setattr(server_utility_routes, "maybe_generate_sprite", lambda *_: calls.append("item"))

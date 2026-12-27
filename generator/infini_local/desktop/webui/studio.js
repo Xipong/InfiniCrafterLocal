@@ -522,9 +522,26 @@
       ['03',t('Обработка спрайта'),sprite.name,sprite.detail,value('INFINI_IMAGE_BACKEND') === 'off' ? t('Настройки сохранены'):t("Фон: {0}", t(optionNames.INFINI_BG_COLOR[value('INFINI_BG_COLOR')]) || chosen('INFINI_BG_COLOR')),'sprites','pixel']
     ].map(([number,title,name,detail,meta,route,glyph]) => `<li><a class="pipeline-step flow-card" href="#${route}" data-flow-card><div class="flow-card-top"><span class="flow-index">${number}</span><span class="flow-title">${icon(glyph)}${title}</span><span class="step-arrow">${icon('arrow')}</span></div><h3>${esc(name)}</h3><p class="flow-detail">${esc(detail)}</p><div class="flow-card-meta">${esc(meta)}</div></a></li>`).join('')}</ol>`;
   }
+  function negotiationNotices() {
+    const rows=state.remote?.runtime?.llm_negotiation;
+    if (!Array.isArray(rows) || !rows.length) return '';
+    const messages={
+      rejected:t('Первый запрос отклонён. Проверяю альтернативу.'),
+      recovery_failed:t('Первый запрос отклонён. Альтернатива не вернула пригодный JSON. Не сохранено.'),
+      recovered_not_saved:t('Первый запрос отклонён. Альтернатива вернула JSON, но переключение не сохранено.'),
+      saved:t('Первый запрос отклонён. Альтернатива вернула JSON. Переключение сохранено для текущей конфигурации.'),
+      saved_reused:t('Используется подтверждённое переключение для текущей конфигурации.'),
+      saved_inactive:t('Переключение сохранено для предыдущей конфигурации и больше не применяется.')
+    };
+    return rows.map(row=>{
+      const mode=row.kind === 'responses_to_chat' ? 'Responses → Chat Completions':'json_schema → json_object';
+      const scope=row.scope === 'schema' ? t('только эта схема'):row.scope === 'attempt' ? t('только этот запрос'):t('профиль');
+      return `<p class="readout-note"><strong>${esc(row.profile)} · ${esc(mode)} · ${esc(scope)}</strong><br>${esc(messages[row.state] || '')} ${t('Это статус запроса, не результат генерации предмета.')}</p>`;
+    }).join('');
+  }
   function homeActivity() {
     const health=healthSummary();
-    return `<div class="server-readout">${[[t('Активных крафтов'),health.active],[t('В очереди'),health.waiting],[t('Приём запросов'),health.accepting]].map(([label,val])=>`<div><span>${label}</span><strong>${val}</strong></div>`).join('')}</div><p class="readout-note">${health.known ? t('Последний ответ генератора. Обновляется при проверке соединения.'):t('Состояние очереди появится после проверки соединения.')}</p>`;
+    return `<div class="server-readout">${[[t('Активных крафтов'),health.active],[t('В очереди'),health.waiting],[t('Приём запросов'),health.accepting]].map(([label,val])=>`<div><span>${label}</span><strong>${val}</strong></div>`).join('')}</div><p class="readout-note">${health.known ? t('Последний ответ генератора. Обновляется при проверке соединения.'):t('Состояние очереди появится после проверки соединения.')}</p>${negotiationNotices()}`;
   }
   function serviceConnections() {
     const provider=value('INFINI_LLM_PROVIDER','local'),backend=value('INFINI_IMAGE_BACKEND','sdcpp');
@@ -798,13 +815,14 @@
         if (!known) return null;
         const probed = data.serverAliveProbed === true;
         const alive = probed && typeof data.serverAlive === 'boolean' ? data.serverAlive : null;
+        const loading = alive === false && data.lastProbe?.loading === true;
         const managed = typeof data.autostart === 'boolean' ? data.autostart : null;
         const process = typeof data.processAlive === 'boolean' ? data.processAlive : null;
         const exited = process === false && Number.isInteger(data.processReturncode);
         const rows = [
-          readout(t('HTTP-ответ'), alive === true ? t('Есть ответ') : alive === false ? t('Нет ответа') : probed ? t('Нет данных') : t('Не проверен'),
+          readout(t('HTTP-ответ'), loading ? t('Сервер загружается') : alive === true ? t('Есть ответ') : alive === false ? t('Нет ответа') : probed ? t('Нет данных') : t('Не проверен'),
             alive === null ? (probed ? t('Результат не указан') : t('HTTP-проверка не выполнена')) : t('На момент снимка'),
-            alive === true ? 'positive' : alive === false && managed === false ? 'attention' : 'neutral'),
+            alive === true ? 'positive' : alive === false && !loading && managed === false ? 'attention' : 'neutral'),
           readout(t('Управляемый процесс'), process === true ? t('Работает') : exited ? t('Завершён') : process === false ? t('Не работает') : t('Нет данных'),
             exited ? t('Код выхода: ') + data.processReturncode : t('Отдельно от HTTP-ответа')),
           readout(t('Запуск'), managed === true ? t('По требованию') : managed === false ? t('Самостоятельный запуск') : t('Нет данных'),
@@ -812,6 +830,22 @@
         ];
         if (managed === true && typeof data.serverConfigured === 'boolean') {
           rows.push(readout(t('Локальная конфигурация'), data.serverConfigured ? t('Задана') : t('Не настроена'), t('Параметры запуска')));
+        }
+        const last = data.lastTxt2Img;
+        const outcomes = {delivered:t('Изображение получено'), failed:t('Ошибка запроса'),
+          invalid_image:t('Повреждённое изображение'), cancelled:t('Запрос отменён')};
+        const outcome = text(last?.outcome), style = text(last?.style);
+        if (Object.hasOwn(outcomes, outcome)) {
+          const formats = {a1111:'A1111', sdcpp:'sd.cpp', openai:'OpenAI'};
+          const details = [];
+          if (Number.isSafeInteger(last.pathIndex) && last.pathIndex > 0) details.push(t('Путь №{0}', last.pathIndex));
+          if (Object.hasOwn(formats, style)) details.push(formats[style]);
+          if (Number.isSafeInteger(last.attempts) && last.attempts >= 0) details.push('POST × ' + last.attempts);
+          if (last.preference === 'reused') details.push(t('Путь и формат из кеша'));
+          if (last.preference === 'recovered') details.push(t('Новый путь или формат'));
+          if (last.preference === 'missed' && outcome !== 'cancelled') details.push(t('Сохранённая комбинация не сработала'));
+          const tone = outcome === 'delivered' ? 'positive' : outcome === 'cancelled' ? 'neutral' : 'attention';
+          rows.push(readout(t('Последний txt2img'), outcomes[outcome], details.join(' · '), tone));
         }
         const endpoint = text(data.serverUrl);
         const startError = text(data.lastStartError);
