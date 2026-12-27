@@ -35,7 +35,7 @@ from infini_local.core.images.config import (
 )
 from infini_local.services import codex_auth
 from infini_local.services.codex_auth import CodexError
-from infini_local.services.visual_asset_pipeline import ImageOutputIOError, load_image_input, save_image_output, truncate_prompt_at_boundary
+from infini_local.services.visual_asset_pipeline import ImageOutputIOError, load_image_input, save_image_output
 from infini_local.storage import image_store
 from infini_local.storage.trace_runtime import (
     log_event,
@@ -126,7 +126,8 @@ def maybe_generate_sprite(data: dict[str, Any]) -> dict[str, Any]:
     visual = data.setdefault("visual", {})
     canvas = int(visual.get("preferredCanvasSize") or 32)
     prompt = normalize_asset_prompt(data, "item", str(visual.get("imagePrompt") or ""), canvas)
-    visual["imagePrompt"] = prompt
+    # imagePrompt is also the art reference for the next craft. The actual
+    # backend request belongs in finalItemPrompt and the diagnostics only.
     topology, minimum, maximum = _authored_sprite_topology(data, "item")
     request = _ImageRequest(
         logical_asset_id=str(data.get("id") or "sprite"), audit_role="item", processing_role="item",
@@ -354,7 +355,7 @@ def _finish_image_request(data: dict[str, Any], request: _ImageRequest, result: 
 
 def _execute_image_request(data: dict[str, Any], request: _ImageRequest) -> _ImageResult:
     """The sole budget → generate → process → validate/refit → commit lifecycle."""
-    result = _ImageResult(final_prompt=request.prompt if request.final_frame_clause else truncate_prompt_at_boundary(request.prompt, 1800))
+    result = _ImageResult(final_prompt=request.prompt)
     attempts: list[dict[str, Any]] = []
     retry_validation: dict[str, Any] | None = None
     if IMAGE_BACKEND == "off":
@@ -535,7 +536,7 @@ def generate_visual_asset(data: dict[str, Any], role: str, prompt: str, negative
     base_prompt = normalize_asset_prompt(data, contract_role, prompt, canvas, entity_id=entity_id)
     frame_clause = image_final_frame_prompt_clause(data, contract_role, canvas, entity_id=entity_id)
     debug = data.setdefault("debug", {})
-    debug[f"{role}FinalPrompt"] = base_prompt if frame_clause else truncate_prompt_at_boundary(base_prompt, 1800)
+    debug[f"{role}FinalPrompt"] = base_prompt
     debug[f"{role}AuthoringPolicy"] = "model_generated"
     topology, minimum, maximum = _authored_sprite_topology(data, "entity:" + entity_id if entity_id else role)
     policy = _PublicationPolicy.REQUIRED_VFX if contract_role in {"vfx_cutout", "vfx_strip"} else _PublicationPolicy.RUNTIME_ASSET
@@ -728,7 +729,6 @@ def maybe_generate_visual_assets(data: dict[str, Any], pending=None) -> dict[str
             final_prompt = str(data.get("debug", {}).get("equip_overlayFinalPrompt") or "")
             if final_prompt:
                 slot["prompt"] = final_prompt
-                visual["equipOverlayPrompt"] = final_prompt
             usable = bool(path) and status in {"generated", "generated_warn_invalid"}
             visual.update({
                 "equipOverlayStatus": status,
@@ -751,7 +751,8 @@ def maybe_generate_visual_assets(data: dict[str, Any], pending=None) -> dict[str
         entity_visual = entity.setdefault("visual", {})
         mode = str(slot.get("assetMode") or "").strip().lower()
         if entity.get("kind") == "item_body":
-            slot.update({"status": item_status, "path": item_path, "url": item_url, "technicalScore": item_score})
+            slot.update({"status": item_status, "path": item_path, "url": item_url, "technicalScore": item_score,
+                         "prompt": visual.get("finalItemPrompt", slot["prompt"])})
             entity_visual.update({"assetMode": "baked_sprite", "spriteStatus": item_status, "spritePath": item_path, "spriteUrl": item_url, "spriteTechnicalScore": item_score})
             continue
         if mode == "reuse_item_icon":

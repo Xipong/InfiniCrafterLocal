@@ -18,7 +18,7 @@ from infini_local.pipelines.visual.assets import build_visual_asset_plan
 from infini_local.services import asset_sync_service, codex_auth
 from PIL import Image, ImageDraw
 from provider_test_support import loopback_server
-from tests.generator.images.test_image_attempt_contracts import Response, offline, png
+from tests.generator.images.test_image_attempt_contracts import Response, invoke, offline, png
 from tests.generator.vfx_image_fixtures import _data, _request, offline_backend
 
 
@@ -66,6 +66,50 @@ def test_model_policy_reaches_retry_and_real_sdcpp_payload(offline, monkeypatch,
         if active:
             assert wire['zimage_prompt_contract'] == mode
             assert wire['zimage_positive_only_prompt'] is positive_only
+
+
+@pytest.mark.parametrize("mode,model,template_model,extra,active", [
+    pytest.param("safe_args", "flux-2-klein-4b.gguf", "z-image.gguf --vae {model}", "", False, id="inactive-template"),
+    pytest.param("safe_args", r"C:\z_image\flux-2-klein-4b.gguf", "{model}", "", False, id="parent-folder"),
+    pytest.param("safe_args", "flux-2-klein-4b.gguf", "{model}", "--lora-model-dir zimage", False, id="unrelated-lora"),
+    pytest.param("template", "flux-2-klein-4b.gguf", "{model}", "--vae z-image-ae", False, id="model-placeholder"),
+    pytest.param("template", "z-image.gguf", r'"C:\Flux 2\klein-4b.gguf" --vae {model}', "", False, id="literal-klein"),
+    pytest.param("template", "flux-2-klein-4b.gguf", "Z_Image-Turbo.gguf --vae {model}", "", True, id="literal-zimage"),
+    pytest.param("template", "flux-2-klein-4b.gguf", "{model}", "--diffusion-model=zimage.gguf", True, id="explicit-extra"),
+    pytest.param("template", "flux-2-klein-4b.gguf", "z-image.gguf", "", False, id="repaired-template"),
+])
+def test_auto_prompt_contract_tracks_effective_diffusion_model(offline, monkeypatch, mode, model, template_model, extra, active):
+    from infini_local.core.images import config
+    from infini_local.services import sdcpp_backend
+
+    # A template missing {model} is repaired before launch. A valid literal
+    # diffusion path can retain that placeholder on a different flag.
+    template = sdcpp_backend.DEFAULT_COMMAND_TEMPLATE.replace("{model}", template_model)
+    for module in (config, backend):
+        monkeypatch.setattr(module, "SDCPP_MODEL", model)
+        monkeypatch.setattr(module, "SDCPP_SERVER_COMMAND_MODE", mode)
+        monkeypatch.setattr(module, "SDCPP_SERVER_COMMAND_TEMPLATE", template)
+        monkeypatch.setattr(module, "SDCPP_SERVER_EXTRA_ARGS", extra)
+        monkeypatch.setattr(module, "SDCPP_STEPS", 4)
+        monkeypatch.setattr(module, "SDCPP_CFG", 1.0)
+        monkeypatch.setattr(module, "SDCPP_SAMPLER", "euler")
+    monkeypatch.setattr(config, "ZIMAGE_PROMPT_CONTRACT", "auto")
+    monkeypatch.setattr(config, "ZIMAGE_POSITIVE_ONLY", True)
+    monkeypatch.setattr(generation, "SPRITE_RETRIES", 1)
+    payloads = []
+
+    def respond(req, **kwargs):
+        payloads.append(json.loads(req.data))
+        return Response(b"corrupt image" if len(payloads) == 1 else png((210, 100, 20)))
+
+    monkeypatch.setattr(backend, "urlopen_no_redirect", respond)
+    assert invoke("entity", "model_policy")[3] == "generated"
+    first, retry = payloads
+    assert first["prompt"] != retry["prompt"]
+    for wire in payloads:
+        assert wire["negative_prompt"] == ("" if active else "UI, text, atlas")
+        assert ("zimage_prompt_contract" in wire) is active
+        assert (wire["steps"], wire["cfg_scale"], wire["sampler_name"], wire["seed"]) == (4, 1.0, "euler", 731)
 
 
 @pytest.mark.parametrize('fault,category', [

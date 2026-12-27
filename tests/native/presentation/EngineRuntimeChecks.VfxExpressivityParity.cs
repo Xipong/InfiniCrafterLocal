@@ -103,7 +103,8 @@ internal static partial class EngineRuntimeChecks
                 Equal(true,VfxManifestSpec.FromJson(manifest.ToJson()).HasSlots,"old trail multiplier5 remains admitted");
                 var projectile=new Projectile{rotation=0,scale=1,spriteDirection=1};
                 var selected=new SpritePresentationSelection("probe",null,null,TextureLocalPose:true);
-                var pose=(VfxTrailPose)typeof(InfiniVfxRuntime).GetMethod("CaptureTrailPose",BindingFlags.Static|BindingFlags.NonPublic)!.Invoke(null,new object?[]{texture,projectile,null,selected,5f})!;
+                var pose=InfiniVfxRuntime.CaptureTrailPose(texture,projectile,null,selected,trail)
+                    ?? throw new InvalidOperationException("expected a captured large trail pose");
                 Equal(new Vector2(5),pose.Scale,"old trail multiplier5 executes without4clamp");
             } finally {borrowedCache.Textures.Clear();system.OnWorldUnload();MaterialClock(tick);}
         });

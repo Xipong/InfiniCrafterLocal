@@ -243,7 +243,9 @@ def test_model_guidance_recommends_current_models_and_accurate_setup(onboarding_
     page.locator('[data-onboarding-step="2"]').click()
     images = page.locator('#onboarding-dialog').inner_text()
     assert ('РЕКОМЕНДУЕМ ЛОКАЛЬНО' if language == 'ru' else 'RECOMMENDED LOCAL MODEL') in images
-    assert page.locator('.onboarding-feature h3').inner_text() == 'Microsoft Mage-Flow Turbo'
+    assert page.locator('.onboarding-feature h3').inner_text() == 'FLUX.2 [klein] 4B'
+    assert page.locator('.onboarding-feature a[href="https://huggingface.co/black-forest-labs/FLUX.2-klein-4B"]').count() == 1
+    assert 'Qwen3 4B' in images and 'FLUX.2 VAE' in images and 'Microsoft Mage-Flow Turbo' in images
     assert 'gpt-image-2' in images and 'medium' in images
     assert 'high' not in images
     assert 'Qwen3-VL' in images and 'VAE' in images and 'sd.cpp' in images
@@ -255,7 +257,10 @@ def test_model_guidance_recommends_current_models_and_accurate_setup(onboarding_
     assert page.locator('.onboarding-content').evaluate('(e)=>e.scrollWidth<=e.clientWidth')
     page.locator('[data-onboarding-step="3"]').click()
     setup = page.locator('#onboarding-dialog').inner_text()
-    assert 'Mage-Flow Turbo' in setup and 'Qwen3-VL' in setup and 'VAE' in setup
+    assert 'FLUX.2 Klein 4B' in setup and 'Qwen3 4B' in setup and 'FLUX.2 VAE' in setup
+    assert 'Qwen3-VL' not in setup and 'Mage-VAE' not in setup
+    assert '512×512' in setup and 'CFG 1.0' in setup and 'Euler' in setup
+    assert page.locator('a[href="https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/flux2.md"]').count() == 1
     assert 'nvidia/nemotron-3.5-super-vl:free' in setup
     assert page.locator('[data-onboarding-copy="nvidia/nemotron-3.5-super-vl:free"]').count() == 1
     assert page.locator('.onboarding-content').evaluate('(e)=>e.scrollWidth<=e.clientWidth')

@@ -72,7 +72,8 @@ def _visual_item_schema() -> dict[str, Any]:
         "additionalProperties": False,
         "properties": {
             "prompt": {"type": "string", "minLength": 1, "maxLength": 1400},
-            "negativePrompt": {"type": "string", "maxLength": 700},
+            "negativePrompt": {"type": "string", "maxLength": 700,
+                               "description": "Shared by the inventory icon, independent body sprites and wearable overlay. Exclude only what none of them needs."},
             "silhouette": {"type": "string", "minLength": 1, "maxLength": 700},
             "visualIdentity": {"type": "string", "minLength": 1, "maxLength": 700},
             "palette": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 256}, "minItems": 1, "maxItems": 8},

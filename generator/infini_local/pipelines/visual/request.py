@@ -40,7 +40,7 @@ from infini_local.pipelines.visual.contract import (
     _response_schema,
     _visual_repair_schema,
 )
-from infini_local.pipelines.visual.context import _presentation_packet_context, _runtime_card
+from infini_local.pipelines.visual.context import _presentation_packet_context, _runtime_card, design_repair_bindings
 from infini_local.pipelines.visual.repair_scope import (
     _scoped_visual_repair_schema,
     _visual_repair_context,
@@ -49,6 +49,12 @@ from infini_local.pipelines.visual.repair import _expand_scoped_visual_repair_pa
 
 
 _VISUAL_STATIC_PREFIX_KEYS = ("task", "assetModeCatalog", "rules", "spritePresentationReadOnly")
+
+
+def _repair_field_roots(permissions: Mapping[str, Any]) -> set[str]:
+    paths = [*(permissions.get("itemPaths") or []), *(permissions.get("equipOverlayPaths") or []),
+             *(path for row in permissions.get("entities") or [] for path in row.get("paths") or [])]
+    return {path.split(".", 1)[0].split("[", 1)[0] for path in paths}
 
 
 def _request_visual_kit(
@@ -60,7 +66,15 @@ def _request_visual_kit(
     previous: Any = None,
     repair_scope: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | MalformedVisualDirectorOutput:
-    runtime_rows = _runtime_card(data)
+    repair = repair_errors is not None
+    if repair and isinstance(previous, MalformedVisualDirectorOutput):
+        raise PlannerUnavailable("Visual syntax must be recovered locally before scoped Repair")
+    scoped_repair = (repair and isinstance(repair_scope, Mapping) and "fieldPermissions" in repair_scope
+                     and not any(error.get("path") == "$" for error in repair_errors or []))
+    permissions = (repair_scope or {})["fieldPermissions"] if scoped_repair else {}
+    roots = _repair_field_roots(permissions)
+    design = not scoped_repair or bool(roots & {"", "prompt", "silhouette", "visualIdentity", "palette", "assetMode", "visualProjectRef"})
+    runtime_rows = _runtime_card(data, include_spawns=design)
     entity_ids = [row["id"] for row in runtime_rows]
     item_body_id = next((row["id"] for row in runtime_rows if row["kind"] == "item_body"), "")
     equipment_overlay = equipment_overlay_requirement(data)
@@ -74,11 +88,6 @@ def _request_visual_kit(
         # Carry appearance intent literally, without importing planned mechanics
         # or turning optional prose into an authority over accepted runtime.
         item_context["literalSynthesis"] = synthesis
-    repair = repair_errors is not None
-    if repair and isinstance(previous, MalformedVisualDirectorOutput):
-        raise PlannerUnavailable("Visual syntax must be recovered locally before scoped Repair")
-    scoped_repair = (repair and isinstance(repair_scope, Mapping) and "fieldPermissions" in repair_scope
-                     and not any(error.get("path") == "$" for error in repair_errors or []))
     allow_entity_baked = entity_baked_sprites_enabled()
     schema = (
         _scoped_visual_repair_schema(entity_ids, equipment_overlay_required, item_body_id, repair_scope or {}, previous, allow_entity_baked=allow_entity_baked)
@@ -162,11 +171,6 @@ def _request_visual_kit(
     response_schema = payload.pop("responseSchema")
     presentation = _presentation_packet_context(data, runtime_rows)
     if scoped_repair:
-        permissions = (repair_scope or {})["fieldPermissions"]
-        paths = [*(permissions.get("itemPaths") or []), *(permissions.get("equipOverlayPaths") or []),
-                 *(path for row in permissions.get("entities") or [] for path in row.get("paths") or [])]
-        roots = {path.split(".", 1)[0].split("[", 1)[0] for path in paths}
-        design = bool(roots & {"", "prompt", "silhouette", "visualIdentity", "palette", "assetMode", "visualProjectRef"})
         sizing = bool(roots & {"", "renderSizePx", "preferredCanvasSize", "inventoryScale", "worldScale", "scale", "grip", "forwardAngleDegrees", "assetMode", "visualProjectRef"})
         if not design:
             parents = payload.pop("parentFactsReadOnly")
@@ -205,6 +209,8 @@ def _request_visual_kit(
         if not sizing:
             presentation.pop("bakeFillByProcessingRole")
             presentation.pop("acceptedPresentationMechanicsReadOnly")
+            if design and (bindings := design_repair_bindings(mechanics, runtime_rows)):
+                presentation["itemLaunchBindingsReadOnly"] = bindings
         else:
             roles = {"item"} if not permissions.get("entities") else set(presentation["bakeFillByProcessingRole"])
             presentation["bakeFillByProcessingRole"] = {key: value for key, value in presentation["bakeFillByProcessingRole"].items() if key in roles}

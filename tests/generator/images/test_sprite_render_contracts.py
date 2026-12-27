@@ -291,6 +291,61 @@ def test_soft_policy_preserves_low_alpha_but_rejects_empty(tmp_path, role):
     assert "empty_alpha_bbox" in validation["reasons"]
     assert post_validation.sprite_validation_fatal(validation)
 
+
+@pytest.mark.parametrize("count", [32, 64])
+def test_same_visible_palette_survives_different_sprite_silhouettes(monkeypatch, count):
+    from infini_local.core.images import config
+    monkeypatch.setattr(config, "BG_COLOR", "transparent")
+    monkeypatch.setattr(post_pixels, "DENOISE_STRAY_PIXELS", False)
+    monkeypatch.setattr(post_pixels, "MAX_COLORS", 32)
+    monkeypatch.setattr(post_pixels, "PIXEL_POSTERIZE", True)
+    colors = [((73 * i + 11) % 200 + 40, (37 * i + 7) % 200 + 40, (13 * i + 3) % 200 + 40, 255)
+              for i in range(count)]
+    stripe = [(x + 4, 32) for x in range(count)]
+    diagonal = [(x + 4, x + 4) for x in range(count)]
+
+    def bake(role, points, hidden):
+        source = Image.new("RGBA", (96, 96), hidden)
+        for point, color in zip(points, colors):
+            source.putpixel(point, color)
+        before = source.tobytes()
+        baked = post_pixels.bake_sprite_from_master(source, 96, role)
+        assert source.tobytes() == before
+        assert baked.getchannel("A").tobytes() == source.getchannel("A").tobytes()
+        assert baked.getpixel((4, 5)) == (0, 0, 0, 0)
+        return [baked.getpixel(point) for point in points]
+
+    with monkeypatch.context() as disabled:
+        disabled.setattr(post_pixels, "PIXEL_POSTERIZE", False)
+        original = bake("runtime:projectile", diagonal, (0, 255, 0, 0))
+    assert len(set(original)) == count
+    item = bake("item", stripe, (0, 0, 0, 0))
+    assert item == bake("runtime:projectile", diagonal, (255, 0, 255, 0))
+    assert item == bake("runtime:child_projectile", diagonal[::-1], (0, 0, 0, 0))
+    assert item == bake("equip_overlay", diagonal, (255, 255, 255, 0))
+    if count <= 32:
+        assert item == original
+    else:
+        assert len(set(item)) <= 32
+
+
+@pytest.mark.parametrize("role", ["runtime:field", "vfx_cutout", "vfx_strip"])
+def test_soft_sprite_bake_bypasses_palette_limit_and_keeps_alpha(monkeypatch, role):
+    from infini_local.core.images import config
+    monkeypatch.setattr(config, "BG_COLOR", "transparent")
+    monkeypatch.setattr(post_pixels, "MAX_COLORS", 24)
+    source = Image.new("RGBA", (64, 64))
+    for i in range(64):
+        source.putpixel((i, i), (30 + i * 3, 110, 150, 1 + i * 4))
+    monkeypatch.setattr(post_pixels, "PIXEL_POSTERIZE", False)
+    original = post_pixels.bake_sprite_from_master(source, 64, role)
+    monkeypatch.setattr(post_pixels, "PIXEL_POSTERIZE", True)
+    baked = post_pixels.bake_sprite_from_master(source, 64, role)
+    assert len({baked.getpixel((i, i))[:3] for i in range(64)}) > 24
+    assert baked.getchannel("A").tobytes() == source.getchannel("A").tobytes()
+    assert baked.tobytes() == original.tobytes()
+
+
 @pytest.mark.parametrize("role", ["runtime:projectile", "runtime:child_projectile"])
 def test_runtime_projectile_postprocess_preserves_authored_axis_and_ends(tmp_path, monkeypatch, role):
     from infini_local.pipelines.images.geometry import sprite_principal_axis_stats

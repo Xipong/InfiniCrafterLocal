@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import math
+from pathlib import PureWindowsPath
 from typing import Any, Mapping
 
 from infini_local.core.images import config as visual_config
@@ -12,6 +13,7 @@ from infini_local.core.images.config import (
     SPRITE_EFFECT_CORE_ALPHA_THRESHOLD,
     SPRITE_ITEM_CORE_ALPHA_THRESHOLD,
 )
+from infini_local.services import sdcpp_backend
 
 # Minimum clear-background evidence for fitted assets; fitting padding cannot supply it.
 SPRITE_MIN_TRANSPARENT_PCT = 0.03
@@ -109,6 +111,27 @@ def sprite_background_positive_clause() -> str:
     return f"on a perfectly solid untextured {chroma_name()}, object fully separated from background, no floor, no cast shadow, no gradient"
 
 
+def _sdcpp_diffusion_filename() -> str:
+    """Read the selected model, ignoring parent directories and unrelated flags."""
+    model = visual_config.SDCPP_MODEL
+    args = visual_config.SDCPP_SERVER_EXTRA_ARGS
+    if visual_config.SDCPP_SERVER_COMMAND_MODE.strip().lower() == "template":
+        template, _, _ = sdcpp_backend.repair_command_template(
+            visual_config.SDCPP_SERVER_COMMAND_TEMPLATE, sdcpp_backend.DEFAULT_COMMAND_TEMPLATE,
+        )
+        # Inspect the template without executing it. Preserve Windows path
+        # separators through the POSIX argument splitter, including bare paths.
+        args = template.replace("{model}", sdcpp_backend.quote_cmd_arg(model)).replace("{extra}", args)
+        args = args.replace("\\", "/")
+    tokens = sdcpp_backend.split_extra_args(args)
+    for index, token in enumerate(tokens):
+        if token == "--diffusion-model" and index + 1 < len(tokens):
+            model = tokens[index + 1]
+        elif token.startswith("--diffusion-model="):
+            model = token.partition("=")[2]
+    return PureWindowsPath(model).name
+
+
 def image_backend_is_zimage() -> bool:
     """True when the configured image backend should use the Z-Image prompt contract."""
     if (visual_config.IMAGE_BACKEND or "").lower() != "sdcpp":
@@ -118,12 +141,8 @@ def image_backend_is_zimage() -> bool:
         return False
     if mode in {"1", "true", "on", "yes", "force", "forced"}:
         return True
-    hay = " ".join([
-        visual_config.SDCPP_MODEL,
-        visual_config.SDCPP_SERVER_COMMAND_TEMPLATE,
-        visual_config.SDCPP_SERVER_EXTRA_ARGS,
-    ]).lower().replace("_", "-")
-    return "z-image" in hay or "zimage" in hay
+    filename = _sdcpp_diffusion_filename().lower().replace("_", "-")
+    return "z-image" in filename or "zimage" in filename
 
 
 def final_sprite_canvas(target_size: int) -> int:

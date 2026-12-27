@@ -62,10 +62,10 @@ internal static partial class EngineRuntimeChecks
             trail.WidthPx=0;Draw(trail,samples);Equal(3,count(),"explicit zero stroke is silent");
             trail.WidthPx=1;Draw(trail,Array.Empty<VfxTrailSample>());Equal(3,count(),"no fabricated missing history");
             var stamp=ExplicitTrail("sprites");stamp.SampleStepTicks=1;
-            var capture=typeof(InfiniVfxRuntime).GetMethod("CaptureTrailPose",BindingFlags.Static|BindingFlags.NonPublic)!;
             var projectile=new Projectile{rotation=0,scale=1,spriteDirection=1,gfxOffY=2};
             var selected=new SpritePresentationSelection("test",null,null,TextureLocalPose:true);
-            VfxTrailPose Capture()=>(VfxTrailPose)capture.Invoke(null,new object?[]{pixel,projectile,null,selected,1f})!;
+            VfxTrailPose Capture()=>InfiniVfxRuntime.CaptureTrailPose(pixel,projectile,null,selected,stamp)
+                ?? throw new InvalidOperationException("expected a captured stamp pose");
             VfxTrailPose old=Capture();projectile.rotation=MathF.PI/2;projectile.scale=2;projectile.spriteDirection=-1;projectile.gfxOffY=6;VfxTrailPose current=Capture();
             var h=new[]{new VfxTrailSample(100,new Vector2(40,60),current),new VfxTrailSample(99,new Vector2(60,60),old)};
             int first=count();Draw(stamp,h,current);Equal(first+2,count(),"sampled stamps have actual recorded poses");

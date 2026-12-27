@@ -63,31 +63,36 @@ def validation_retry_notes(validation: dict[str, Any] | None, role: str = "item"
 
 
 def build_retry_prompt_from_validation(prompt: str, validation: dict[str, Any] | None, role: str, attempt: int, canvas: int) -> str:
-    # Compact the same historical subject/technical core in both styles, then
+    # Preserve the selected subject in both styles, then
     # append the explicit brief. It must not consume the core's existing budget
     # or disappear when the final technical diagnostic is reserved by Z-Image.
     guidance = image_generation_prompt_suffix()
     prompt = str(prompt or "")
-    if prompt.endswith(guidance):
+    prepared = prompt.endswith(guidance)
+    if prepared:
         prompt = prompt[: -len(guidance)]
+    if not prompt.strip():
+        raise ValueError(f"{role}: explicit non-empty image prompt content required")
     bg = sprite_background_positive_clause()
     contract = role_contract_prompt_clause(role, canvas)
     notes = validation_retry_notes(validation, role)
     if image_backend_is_zimage():
         retry_parts = [
-            str(prompt or ""),
-            f"Revision {attempt}: preserve the same exact {role} subject, quantity, action, state, materials, and colors.",
-            f"Composition correction: keep the authored {role} components within the sprite bounds and make their physical arrangement clearer.",
-            str(contract),
+            prompt,
+            f"Revision {attempt}: keep the subject, layout, materials and colors.",
+            contract,
             f"Background correction: {bg}.",
             ("Technical correction: " + notes) if notes else "",
         ]
         return compact_zimage_asset_prompt(retry_parts, role, limit=env_int("INFINI_ZIMAGE_RETRY_PROMPT_LIMIT", 2200)) + guidance
-    extra = (
-        f" STRICT RETRY {attempt}: draw the authored {role} physical arrangement, keep visible components within the sprite bounds, make it readable, "
-        f"{contract}, {bg}, "
-        "no checkerboard, no UI, no text, no scene, no ground, no shadow, no crop"
-    )
+    # The normal image request already contains the role, canvas, background
+    # and frame contract. Keep that brief intact. A validation result justifies
+    # one correction, not a second composition brief or a different subject.
+    if not prepared:
+        prompt += f". {contract}, {bg}"
     if notes:
-        extra += ", fix these technical issues: " + notes
-    return (str(prompt or "") + ", " + extra)[:2800] + guidance
+        prompt += ". Please fix these technical issues: " + notes
+    elif prepared:
+        # Undecodable bytes give no evidence about the subject or its pose.
+        prompt += ". Keep the subject " + bg
+    return prompt + guidance

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import io
+import json
 import os
 from pathlib import PureWindowsPath
 
 from infini_local.desktop import settings_schema
 from infini_local.services import sdcpp_backend
+from tests.generator.images.test_image_attempt_contracts import Response, offline  # noqa: F401
 
 
 def _cfg(*, root: str) -> sdcpp_backend.SdcppBackendConfig:
@@ -73,4 +76,52 @@ def test_no_rocm_root_returns_an_unmodified_environment_copy() -> None:
     assert env is not base
 
 
-# One collected item per contract module; individual checks keep source order and tracebacks.
+def test_klein_retries_keep_the_same_prompt_except_the_png_diagnosis(offline, monkeypatch):
+    from PIL import Image
+    from infini_local.core.images import config
+    from infini_local.pipelines.images import backends, retry, stage
+    from infini_local.pipelines.images.prompts import image_generation_prompt_suffix
+    from tests.generator.images.test_image_display_budget import _accepted_visual_data, _framing
+
+    profile = _cfg(root="")
+    monkeypatch.setattr(config, "SDCPP_MODEL", profile.model)
+    monkeypatch.setattr(config, "ZIMAGE_PROMPT_CONTRACT", profile.zimage_prompt_contract)
+    monkeypatch.setattr(config, "ZIMAGE_POSITIVE_ONLY", profile.zimage_positive_only)
+    monkeypatch.setattr(backends, "_sdcpp_config", lambda: profile)
+    monkeypatch.setattr(stage, "SPRITE_RETRIES", 1)
+    data = _accepted_visual_data(long_art=True)
+    data["visual"]["negativePrompt"] = data["visualKit"]["item"]["negativePrompt"] = "text, blurry edges"
+    sent = []
+
+    def raw(bounds):
+        image = Image.new("RGBA", (64, 64), (255, 0, 255, 255))
+        image.paste((175, 70, 32, 255), bounds)
+        encoded = io.BytesIO()
+        image.save(encoded, format="PNG")
+        return encoded.getvalue()
+
+    tiny, valid = raw((31, 31, 33, 33)), raw((18, 4, 46, 60))
+
+    def respond(request, **kwargs):
+        sent.append(json.loads(request.data))
+        return Response(tiny if len(sent) % 2 else valid)
+
+    monkeypatch.setattr(backends, "urlopen_no_redirect", respond)
+    result = stage.maybe_generate_visual_assets(data)
+    assert len(sent) == 4
+    for i, role in ((0, "item"), (2, "runtime:child_projectile")):
+        first, corrected = sent[i:i+2]
+        attempts = json.loads(result["debug"][role + "SpriteValidation"])
+        assert not attempts[0]["validation"]["ok"] and attempts[1]["validation"]["ok"]
+        notes = retry.validation_retry_notes(attempts[0]["validation"], role)
+        assert notes and notes in corrected["prompt"]
+        assert _framing(first["prompt"]) == _framing(corrected["prompt"])
+        assert _framing(first["prompt"])["itemPaletteReference"] == data["visualKit"]["item"]["palette"]
+        for payload in (first, corrected):
+            assert (payload["steps"], payload["cfg_scale"], payload["sampler_name"]) == (4, 1, "euler")
+            assert payload["negative_prompt"] == "text, blurry edges"
+            assert payload["prompt"].endswith(image_generation_prompt_suffix())
+            assert payload["prompt"].count("pixel-art canvas") == 1
+        assert first | {"prompt": corrected["prompt"]} == corrected
+        # The existing role, background, geometry and style need no second brief.
+        assert len(corrected["prompt"]) - len(first["prompt"]) <= len(notes) + 40

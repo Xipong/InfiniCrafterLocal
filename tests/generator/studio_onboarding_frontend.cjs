@@ -101,6 +101,7 @@ function fixture({seen=false,step=0,completed=false,otherDialog=false}={}) {
         assert(!html.includes('Gemma') && !html.includes('XingChen'));
       }
       if(step===2) {
+        assert(html.includes('<h3>FLUX.2 [klein] 4B</h3>'));
         assert(html.includes('<h3>Microsoft Mage-Flow Turbo</h3>'));
         assert(html.includes('Qwen3-VL') && html.includes('VAE'));
         assert(html.includes('gpt-image-2') && html.includes('medium') && !html.includes('high'));
@@ -108,9 +109,9 @@ function fixture({seen=false,step=0,completed=false,otherDialog=false}={}) {
         assert(!html.includes('2.5') && !html.includes('2.6'));
       }
       if(step===3) {
-        assert(html.includes('Mage-Flow Turbo') && html.includes('Qwen3-VL') && html.includes('Mage-VAE'));
-        assert(html.includes('https://github.com/leejet/stable-diffusion.cpp/blob/master-1068-fc350be/docs/mage_flow.md'));
-        assert(html.includes('CFG 1.0') && html.includes('512–2048'));
+        assert(html.includes('FLUX.2 Klein 4B') && html.includes('Qwen3 4B') && html.includes('FLUX.2 VAE'));
+        assert(html.includes('https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/flux2.md'));
+        assert(html.includes('CFG 1.0') && html.includes('512×512') && html.includes('Euler'));
         assert(html.includes('data-onboarding-copy="nvidia/nemotron-3.5-super-vl:free"'));
       }
     }

@@ -86,6 +86,7 @@ def test_actual_adapter_receives_overlay_design_and_exact_slot_fit(offline, monk
     expected = {
         "equipmentSlot": slot, "canvasSizePx": 48, "wholeTextureFitMaxPx": fit,
         "silhouette": authored["silhouette"], "visualIdentity": authored["visualIdentity"],
+        "itemPaletteReference": frozen["visualKit"]["item"]["palette"],
     }
     if slot == "accessory":
         expected["accessoryMount"] = "shoulder"
@@ -223,3 +224,26 @@ def test_unknown_explicit_slot_does_not_gain_guessed_body_placement():
     data = _accepted_equipment("head")
     data["armor"]["slot"] = "helmet"
     assert image_final_frame_prompt_clause(data, "equip_overlay", 48) == ""
+
+
+def test_rebaking_does_not_feed_generated_instructions_into_the_next_craft(offline):
+    from infini_local.pipelines.context.presentation import presentation_parent_card_for_llm
+    from infini_local.storage.world_storage import sanitize_recipe_for_delivery
+
+    _, requests = offline
+    data = _accepted_equipment(mount="waist")
+    kit = copy.deepcopy(data["visualKit"])
+    first = generation.maybe_generate_visual_assets(data)
+    assert first["visual"]["finalItemPrompt"] == requests[0]["payload"]["prompt"]
+    assert first["debug"]["equip_overlayFinalPrompt"] == requests[1]["payload"]["prompt"]
+    delivered = sanitize_recipe_for_delivery(first)
+    for stage in ("visual", "vfx"):
+        card = presentation_parent_card_for_llm({"generatedData": delivered}, stage=stage)
+        parent = card["raw"]["generatedParent"]["visual"]
+        assert parent["imagePrompt"] == kit["item"]["prompt"]
+        assert parent["equipOverlayPrompt"] == kit["equipOverlay"]["prompt"]
+        assert parent["palette"] == kit["item"]["palette"]
+    generation.maybe_generate_visual_assets(first)
+    assert len(requests) == 4
+    assert [r["payload"] for r in requests[:2]] == [r["payload"] for r in requests[2:]]
+    assert first["visualKit"] == kit

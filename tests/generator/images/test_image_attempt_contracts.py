@@ -1,6 +1,6 @@
 """Offline canonical image attempt contracts; no live services."""
 from __future__ import annotations
-from infini_local.core import asset_files
+from infini_local.core import asset_files, llm_config
 
 import copy
 import hashlib
@@ -101,6 +101,24 @@ def invoke(kind, asset_id, data=None):
         return generation.generate_visual_asset(data, 'vfx:grain', job['prompt'], job['negativePrompt'], job['assetId'], 32, processing_role=kind)
     role = 'runtime:projectile' if kind == 'entity' else kind
     return generation.generate_visual_asset(data, role, 'one isolated amber round fixture with distinct core', 'UI, text, atlas', asset_id, 32, entity_id='orb' if kind == 'entity' else '')
+
+@pytest.mark.parametrize("kind", ["vfx_strip", "vfx_cutout"])
+@pytest.mark.parametrize("style", ["Default", "Terraria Like"])
+def test_prompt_only_vfx_preserves_complete_backend_brief(offline, monkeypatch, kind, style):
+    _, requests = offline
+    monkeypatch.setattr(llm_config, "PROMPT_STYLE", style)
+    request = _request(layout=kind.removeprefix("vfx_"))
+    request["prompt"] = ("White mask with a 2×3 grid. " * 50).strip()
+    live, preview = _data([request]), _data([copy.deepcopy(request)])
+    invoke(kind, "probe", live)
+    assert len(requests) == 1
+    sent = requests[0]["payload"]["prompt"]
+    assert request["prompt"] in sent
+    monkeypatch.setattr(generation, "IMAGE_BACKEND", "off")
+    assert invoke(kind, "probe", preview)[-1] == "prompt_only"
+    assert len(requests) == 1
+    assert preview["debug"]["vfx:grainFinalPrompt"] == sent
+
 
 @pytest.mark.parametrize('kind,distinct_ids', [
     ('item', False), ('entity', False), ('impact', False), ('equip_overlay', False),

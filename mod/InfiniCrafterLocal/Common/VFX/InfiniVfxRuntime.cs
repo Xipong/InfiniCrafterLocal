@@ -113,8 +113,14 @@ public static partial class InfiniVfxRuntime
 {
     public static void OnTick(Projectile projectile, GeneratedItemData data, string entityId, VfxManifestSpec manifest, ref InfiniVfxState state)
     {
+        UpdatePeriodicEffects(projectile, data, entityId, manifest, ref state);
+        CaptureExplicitTrails(projectile, data, entityId, manifest, state);
+    }
+
+    internal static void UpdatePeriodicEffects(Projectile projectile, GeneratedItemData data, string entityId, VfxManifestSpec manifest, ref InfiniVfxState state)
+    {
         if (Main.dedServ || manifest is null || !manifest.HasSlots) return;
-        BeginPresentationTick(projectile, data, entityId, ref state);
+        BeginWorldTick(projectile, ref state);
         InfiniDetachedVfxSystem.RegisterPeriodicElements(data,entityId,state.SourceKey,VfxSourceBinding.Capture(projectile));
         InfiniDetachedVfxSystem.RegisterMaterialPaths(data,entityId,state.SourceKey,VfxSourceBinding.Capture(projectile));
         foreach (VfxSlotSpec slot in manifest.Slots)
@@ -130,7 +136,7 @@ public static partial class InfiniVfxRuntime
     public static bool OnEvent(Projectile projectile, GeneratedItemData data, string entityId, string eventName, VfxManifestSpec manifest, ref InfiniVfxState state, Vector2 center,ulong occurrence=0,bool includeEventEmissions=true)
     {
         if (Main.dedServ || manifest is null || !manifest.HasSlots) return false;
-        BeginPresentationTick(projectile, data, entityId, ref state);
+        BeginWorldTick(projectile, ref state);
         InfiniVfxProjectileSnapshot snapshot = InfiniVfxProjectileSnapshot.Capture(projectile, data, entityId);
         if (!snapshot.IsValidFor(data.RuntimeProgram.TryGetEntity(entityId))) return false;
         if(occurrence==0)occurrence=InfiniDetachedVfxSystem.NewMaterialOccurrence();
@@ -164,13 +170,6 @@ public static partial class InfiniVfxRuntime
             EmitSound(anchor, slot);
         }
         return emitted;
-    }
-
-    private static void BeginPresentationTick(Projectile projectile, GeneratedItemData data, string entityId, ref InfiniVfxState state)
-    {
-        if (state.LastGameUpdate == Main.GameUpdateCount) return;
-        BeginWorldTick(projectile, ref state);
-        CaptureExplicitTrails(projectile,data,entityId,state);
     }
 
     private static void BeginWorldTick(Projectile projectile, ref InfiniVfxState state)

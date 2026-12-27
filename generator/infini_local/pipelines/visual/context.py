@@ -6,11 +6,81 @@ import copy
 from typing import Any, Mapping
 
 from infini_local.core.visual_contract_schema import front_hand_sprite_requirement, collision_path_source
+from infini_local.core.runtime_authoring.binding_use_policy import wire_action, wire_contact_damage
+from infini_local.core.runtime_authoring.event_producer_validation import item_body_producer_bindings
 from infini_local.core.runtime_authoring.wire_views import runtime_event_inventory
 from infini_local.pipelines.visual.contract import _visual_item_schema
 
 
-def _runtime_card(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _projectile_spawns(entity: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep actual releases on their source. The child's own spawn row is shared."""
+    from infini_local.core.runtime_authoring.capability_registry import (
+        CONTROLLER_OPCODE, EVENT_ACTION_OPCODE, WIRE_EVENT_ACTION_OPCODE,
+    )
+    result: dict[str, Any] = {}
+    controller = entity.get("controller")
+    targeting = entity.get("targeting")
+    if (isinstance(controller, Mapping) and controller.get("code") == CONTROLLER_OPCODE["target_and_fire"]
+            and isinstance(targeting, Mapping) and targeting.get("shotEntityId")):
+        result["targeting"] = {key: targeting[key] for key in (
+            "shotEntityId", "intervalTicks", "count", "spreadRadians", "rangeTiles", "hardRange",
+            "sameTargetBias", "targetPolicy", "requireLineOfSight", "maxLeadTicks",
+        ) if key in targeting}
+
+    spawns = []
+    for action in entity.get("events") or []:
+        if not isinstance(action, Mapping) or not action.get("entityId"):
+            continue
+        code = action.get("actionCode")
+        name = action.get("action")
+        if type(code) is not int or not isinstance(name, str) or WIRE_EVENT_ACTION_OPCODE.get(name) != code:
+            continue
+        if code == EVENT_ACTION_OPCODE["spawn_on_event"]:
+            fields = ("count", "spreadRadians", "hitTargetSpawn")
+        elif code == EVENT_ACTION_OPCODE["emit_to_targets_on_event"]:
+            fields = ("stepCount", "stepRangeTiles", "selectionAnchor", "repeatPolicy",
+                      "requireLineOfSight", "initialIgnoreCountdownUpdates")
+        else:
+            continue
+        spawns.append({key: copy.deepcopy(action[key]) for key in (
+            "id", "event", "useInput", "periodTicks", "reactionCooldownTicks",
+            "action", "entityId", "delayTicks", *fields,
+        ) if key in action})
+    if spawns:
+        result["spawnEventsReadOnly"] = spawns
+    return result
+
+
+def design_repair_bindings(mechanics: Mapping[str, Any], runtime_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep direct launches and the inputs that trigger item-body projectiles."""
+    from infini_local.core.runtime_authoring.capability_registry import EVENT_KIND_REGISTRY
+
+    bindings = [{"id": row["id"], "input": row["input"],
+                 "action": wire_action(row), "contactDamage": wire_contact_damage(row)}
+                for row in mechanics.get("bindings") or [] if isinstance(row, Mapping)]
+    item = next((row for row in runtime_rows if row["kind"] == "item_body"), {})
+    producers = set()
+    include_contact = False
+    for spawn in item.get("spawnEventsReadOnly", []):
+        event = spawn["event"]
+        matches = item_body_producer_bindings(event, target_id=item["id"], target_calls=(), bindings=bindings)
+        producers.update(row["id"] for row in matches if spawn.get("useInput") in (None, "both", row["input"]))
+        if matches and EVENT_KIND_REGISTRY[event].producer_binding_contact_damage is not None:
+            include_contact = True
+
+    result = []
+    for row in bindings:
+        action = row["action"]
+        if action.get("kind") != "spawn_entity" and row["id"] not in producers:
+            continue
+        policy: dict[str, Any] = {"action": {key: action[key] for key in ("kind", "targetId")}}
+        if include_contact:
+            policy["contactDamage"] = row["contactDamage"]
+        result.append({"id": row["id"], "input": row["input"], "usePolicy": policy})
+    return result
+
+
+def _runtime_card(data: Mapping[str, Any], *, include_spawns: bool = True) -> list[dict[str, Any]]:
     from infini_local.core.runtime_authoring.capability_registry import (
         CAPABILITY_REGISTRY,
         CONTROLLER_OPCODE,
@@ -20,8 +90,7 @@ def _runtime_card(data: Mapping[str, Any]) -> list[dict[str, Any]]:
     runtime = data.get("runtimeProgram") if isinstance(data.get("runtimeProgram"), Mapping) else {}
     events_by_entity: dict[str, list[str]] = {}
     for row in runtime_event_inventory(data):
-        if isinstance(row, Mapping):
-            events_by_entity.setdefault(str(row.get("entityId") or ""), []).append(str(row.get("event") or ""))
+        events_by_entity.setdefault(row["entityId"], []).append(row["event"])
     rows: list[dict[str, Any]] = []
     for entity in runtime.get("entities") or []:
         if not isinstance(entity, Mapping):
@@ -48,6 +117,7 @@ def _runtime_card(data: Mapping[str, Any]) -> list[dict[str, Any]]:
                 member: CAPABILITY_REGISTRY[fn].summary for fn, member in PROJECTILE_MODIFIER_COMPONENTS.items() if member in entity
             } | ({"whipUsesOwnerGravity": CAPABILITY_REGISTRY["orient_whip_to_owner_gravity"].summary} if entity.get("whipUsesOwnerGravity") is True else {}),
             "events": sorted(set(events_by_entity.get(str(entity.get("id") or ""), []))),
+            **(_projectile_spawns(entity) if include_spawns else {}),
             "bodyGeometrySourcesReadOnly": {"collision_path": collision_path_source(entity), "aimAxisAvailable": isinstance(entity.get("aim"), Mapping)},
             "hitbox": copy.deepcopy(entity.get("hitbox") or {}),
             **{field: copy.deepcopy(entity[field]) for field in ("spawn", "lifetimeTicks", "collision", "hitboxCurve", "light", *PROJECTILE_MODIFIER_COMPONENTS.values(), "whipUsesOwnerGravity") if field in entity},

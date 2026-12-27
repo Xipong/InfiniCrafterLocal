@@ -123,7 +123,8 @@ def test_retry_retains_accepted_design_and_commits_only_complete_item(craft, mon
     if saved_stage in {"visual", "vfx"}:
         expected_prompt = images.normalize_asset_prompt(
             accepted, "item", accepted["visual"]["imagePrompt"], accepted["visual"]["preferredCanvasSize"])
-        assert result["visual"]["imagePrompt"] == expected_prompt
+        assert any(call["prompt"] == expected_prompt for call in craft.image_calls)
+        assert result["visual"]["imagePrompt"] == accepted["visual"]["imagePrompt"]
         for field in ("negativePrompt", "palette", "preferredCanvasSize"):
             assert result["visual"][field] == accepted["visual"][field]
     if saved_stage == "vfx":

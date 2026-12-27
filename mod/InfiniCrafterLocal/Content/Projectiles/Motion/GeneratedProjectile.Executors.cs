@@ -79,12 +79,17 @@ public sealed partial class GeneratedProjectile
             float s = _entity.Light.Strength;
             Lighting.AddLight(Projectile.Center, c.R / 255f * s, c.G / 255f * s, c.B / 255f * s);
         }
-        InfiniVfxRuntime.OnTick(Projectile, _data, _entity.Id, _data.VfxManifest, ref _vfxState);
+        InfiniVfxRuntime.UpdatePeriodicEffects(Projectile, _data, _entity.Id, _data.VfxManifest, ref _vfxState);
 
         if (_entity.Rotation is null && Projectile.velocity.LengthSquared() > 0.01f)
             Projectile.rotation = SpritePresentation.ProjectileNativeRotation(_entity!, Projectile.velocity.ToRotation());
 
         ApplyMotionRotation();
+
+        // Events keep their own instantaneous snapshots. Sample a live trail only
+        // after the last pose update (Projectile.Update decrements numUpdates before AI).
+        if (Projectile.extraUpdates == 0 || Projectile.numUpdates < 0)
+            InfiniVfxRuntime.CaptureExplicitTrails(Projectile, _data, _entity.Id, _data.VfxManifest, _vfxState);
 
         // Terraria decrements timeLeft after AI; 2 is still a live update and
         // is also the keep-alive value used by held/channelled controllers.

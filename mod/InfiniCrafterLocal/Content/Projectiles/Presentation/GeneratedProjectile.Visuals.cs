@@ -52,8 +52,7 @@ public sealed partial class GeneratedProjectile
             * selected.FrameScale(source.Width, source.Height);
         SpriteEffects effects = Projectile.spriteDirection < 0 ? SpriteEffects.FlipHorizontally : SpriteEffects.None;
         float rotation = selected.ProjectileRotation(_entity, Projectile.rotation, effects);
-        Vector2 origin = MotionSpriteOrigin(_entity, selected, source.Width, source.Height, scale, effects,
-            rotation, _entity.Aim is not null ? MotionAxis(Owner(), publish: false) : _initialDirection);
+        Vector2 origin = MotionSpriteOrigin(selected, source.Width, source.Height, scale, effects, rotation);
         Main.spriteBatch.Draw(texture, Projectile.Center - Main.screenPosition + new Vector2(0f, Projectile.gfxOffY), source, Projectile.GetAlpha(lightColor), rotation, origin, scale, effects, 0f);
     }
 

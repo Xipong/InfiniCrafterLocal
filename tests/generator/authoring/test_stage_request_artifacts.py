@@ -174,6 +174,10 @@ def test_actual_stage_seam_records_complete_request_before_provider_without_live
         else:
             assert packet['repairScope']['fieldPermissions']['itemPaths'] == ['silhouette']
             assert 'acceptedPresentationMechanicsReadOnly' not in packet
+            assert packet['itemLaunchBindingsReadOnly'] == [{
+                'id': 'primary_workbench', 'input': 'primary_use',
+                'usePolicy': {'action': {'kind': 'spawn_entity', 'targetId': 'workbench_blade'}},
+            }]
             assert packet['brokenFragments']['item'] == {'prompt': 'frozen'}
             assert 'geometryCoverage' in packet['spritePresentationReadOnly']
 
