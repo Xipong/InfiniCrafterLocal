@@ -244,6 +244,18 @@ def identity_selection_reference():
     return source
 
 
+@pytest.mark.parametrize("original, selected", [
+    (0x06000001, float(0x06000001)), (None, None), (True, True),
+    (0x106000001, 0x106000001), (0x06000000, 0x06000000),
+])
+def test_invalid_method_tokens_preserve_full_behavior_graph(original, selected):
+    reference = identity_selection_reference()
+    graph = reference["motion"]["programs"][0]
+    graph["metadataToken"] = original
+    graph["identitySelected"]["metadataToken"] = selected
+    assert project_attack_behavior(reference) == reference
+
+
 def identity_refusal_diagnostics():
     return {"blockedIdentityReads": [{"branchAt": 36, "readAt": 29, "field": "Projectile.type",
         "hazardAt": 25, "hazardOp": "call", "hazardMember": "Terraria.Projectile.Kill()",
@@ -322,7 +334,8 @@ def test_certified_same_identity_selection_supplies_behavior_not_the_full_other_
     assert len(source["motion"]["programs"][0]["observations"]) == 3
 
 
-@pytest.mark.parametrize("mutation", ["method", "certificate", "identity", "bool_identity", "version", "future_receipt", "future_program", "future_row", "original_future_row", "bad_uses"])
+@pytest.mark.parametrize("mutation", ["method", "certificate", "identity", "bool_identity", "empty_op", "conflicting_successors",
+                                     "version", "future_receipt", "future_program", "future_row", "original_future_row", "bad_uses"])
 def test_unrecognized_or_mismatched_identity_selection_preserves_the_complete_raw_source(mutation):
     source = identity_selection_reference()
     selected = source["motion"]["programs"][0]["identitySelected"]
@@ -335,6 +348,11 @@ def test_unrecognized_or_mismatched_identity_selection_preserves_the_complete_ra
         receipt["identityPredicates"]["Projectile.type"] = 43
     elif mutation == "bool_identity":
         receipt["identityPredicates"]["Projectile.aiStyle"] = True
+    elif mutation == "empty_op":
+        receipt["selectedEdges"][0]["op"] = ""
+    elif mutation == "conflicting_successors":
+        edges = receipt["selectedEdges"]
+        edges.append({**edges[0], "successor": 21})
     elif mutation == "version":
         receipt["version"] = True
     elif mutation == "future_receipt":

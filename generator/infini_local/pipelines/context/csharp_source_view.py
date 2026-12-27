@@ -10,7 +10,10 @@ import hashlib
 import re
 from typing import Any
 
-from infini_local.pipelines.context.attack_behavior import _PROGRAM_FIELDS, _ROW_FIELDS, _known_identity_receipt_fields
+from infini_local.pipelines.context.attack_behavior import (
+    _PROGRAM_FIELDS, _ROW_FIELDS, _identity_edge_index, _known_identity_receipt_fields,
+    _method_definition_token, _projectile_identity, _same_graph_token, _same_projectile_identity,
+)
 
 SOURCE_READING = (
     "Read-only decompiled C# source, never executable Author code or an imported behavior. "
@@ -56,7 +59,7 @@ def project_lifecycle_source(reference: dict[str, Any]) -> dict[str, Any]:
     if (not isinstance(value, dict) or set(value) != fields
             or value["source"] != "verified_conditional_native_lifecycle_csharp"
             or type(value["version"]) is not int or value["version"] != 1 or value["root"] != "Kill"
-            or not _identity(value["relevanceIdentity"]) or value["relevanceIdentity"] != reference.get("identityPredicates")
+            or not _same_projectile_identity(value["relevanceIdentity"], reference.get("identityPredicates"))
             or value["scope"] != _LIFECYCLE_SCOPE
             or not isinstance(value["unresolved"], list) or any(not isinstance(row, str) for row in value["unresolved"])
             or not isinstance(value["records"], list)):
@@ -134,6 +137,11 @@ def project_lifecycle_source(reference: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _guards_match_identity(guards: list, identity: Any) -> bool:
+    return (bool(guards) and _projectile_identity(identity)
+            and all(guard["literal"] == identity[guard["field"].removeprefix("Terraria.")] for guard in guards))
+
+
 def _model_records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
     envelope = reference.get("nativeCSharpSource")
     if (not isinstance(envelope, dict) or set(envelope) != {"source", "version", "records", "unresolved", "scope"}
@@ -155,7 +163,9 @@ def _model_records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | Non
             return None
         if record["coverage"] == "identity_specialized_method":
             identity = record.get("identitySpecialization")
-            if not isinstance(identity, dict) or set(identity) != {"identityPredicates", "scope"} or not _identity(identity["identityPredicates"]) or identity["scope"] not in _IDENTITY_SCOPES:
+            if (not isinstance(identity, dict) or set(identity) != {"identityPredicates", "scope"}
+                    or not _same_projectile_identity(identity["identityPredicates"], reference.get("identityPredicates"))
+                    or identity["scope"] not in _IDENTITY_SCOPES):
                 return None
         elif "identitySpecialization" in record:
             return None
@@ -166,6 +176,11 @@ def _model_records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | Non
                     or guard["operator"] != "==" or type(guard["literal"]) is not int
                     or guard["scope"] != "only_if_original_guard_is_reached; enclosing_dispatch_unknown"):
                 return None
+        if record["coverage"] == "conditional_ast_regions":
+            if not _guards_match_identity(record["entryGuards"], reference.get("identityPredicates")):
+                return None
+        elif record["entryGuards"]:
+            return None
         result[record["id"]] = record
     return result
 
@@ -286,7 +301,7 @@ def _definition(value: Any) -> tuple | None:
     if cert is None:
         return None
     token = value.get("metadataToken")
-    if type(token) is not int or not 0x06000001 <= token <= 0x06ffffff:
+    if not _method_definition_token(token):
         return None
     return (*cert, token)
 
@@ -350,7 +365,7 @@ def _records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
                     or not 1 <= location["startLine"] <= location["endLine"] <= lines):
                 return None
         guards = record.get("entryGuards", [])
-        if not isinstance(guards, list) or record["coverage"] == "conditional_ast_regions" and not guards:
+        if not isinstance(guards, list):
             return None
         for guard in guards:
             if (not isinstance(guard, dict) or set(guard) != {"field", "operator", "literal", "ilOffset", "scope"}
@@ -365,8 +380,7 @@ def _records(reference: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
                 for window in record["coveredWindows"]):
             return None
         if record["coverage"] == "conditional_ast_regions":
-            if (not _identity(identity) or not record["coveredWindows"]
-                    or any(guard["literal"] != identity[guard["field"].removeprefix("Terraria.")] for guard in guards)
+            if (not _guards_match_identity(guards, identity) or not record["coveredWindows"]
                     or any(window["literal"] != identity["Projectile." + window["field"]] for window in record["coveredWindows"])):
                 return None
         elif guards or record["coveredWindows"]:
@@ -447,7 +461,7 @@ def _known_graph(program: Any) -> bool:
     selected = program.get("identitySelected")
     return "identitySelected" not in program or (
         _known_graph(selected) and _certificate(selected) == _certificate(program)
-        and ("metadataToken" in selected) == ("metadataToken" in program) and _token_matches(selected, program))
+        and _same_graph_token(selected, program))
 
 
 def _at_path(reference: dict[str, Any], path: list[str | int]) -> tuple[Any, str | int, Any] | None:
@@ -656,22 +670,13 @@ _IDENTITY_SCOPES = (_IDENTITY_SCOPE,
 
 
 
-def _identity(value: Any) -> bool:
-    return isinstance(value, dict) and set(value) == {"Projectile.type", "Projectile.aiStyle"} and all(type(v) is int for v in value.values())
-
-
-def _edge_index(edges: Any) -> dict[int, dict] | None:
-    """Each conditional IL site has one selected successor, never two."""
-    if not isinstance(edges, list):
-        return None
-    result = {}
-    for edge in edges:
-        if (not isinstance(edge, dict) or set(edge) != {"at", "block", "op", "successor"}
-                or any(not _integer(edge[key]) for key in ("at", "block", "successor"))
-                or not isinstance(edge["op"], str) or not edge["op"] or edge["at"] in result):
-            return None
-        result[edge["at"]] = edge
-    return result
+def _same_source_locations(candidate: Any, verified: list) -> bool:
+    # Source maps mirror validated flat location rows. Python equality alone
+    # would also accept True or 1.0 for an integer line or IL offset.
+    return (isinstance(candidate, list) and len(candidate) == len(verified)
+            and all(isinstance(row, dict) and row.keys() == original.keys()
+                    and all(type(row[key]) is type(value) and row[key] == value for key, value in original.items())
+                    for row, original in zip(candidate, verified)))
 
 
 def _specialized_record(reference: dict[str, Any], record: dict[str, Any]) -> dict[str, Any] | None:
@@ -682,9 +687,9 @@ def _specialized_record(reference: dict[str, Any], record: dict[str, Any]) -> di
     proof = view["proof"]
     if (not isinstance(proof, dict) or set(proof) != {"version", "source", "originalCodeSha256", "identityPredicates", "scope", "selectedEdges", "removedGuards"}
             or type(proof["version"]) is not int or proof["version"] != 1 or proof["source"] != "certified_receiver_identity_ast"
-            or proof["originalCodeSha256"] != record["codeSha256"] or not _identity(proof["identityPredicates"])
-            or not _identity(reference.get("identityPredicates"))
-            or proof["identityPredicates"] != reference.get("identityPredicates") or proof["scope"] not in _IDENTITY_SCOPES
+            or proof["originalCodeSha256"] != record["codeSha256"]
+            or not _same_projectile_identity(proof["identityPredicates"], reference.get("identityPredicates"))
+            or proof["scope"] not in _IDENTITY_SCOPES
             or view["coverage"] != "identity_specialized_method" or record["coverage"] != "whole_method"
             or not isinstance(view["code"], str) or not view["code"].strip()
             or hashlib.sha256(view["code"].encode()).hexdigest() != view["codeSha256"]):
@@ -692,7 +697,7 @@ def _specialized_record(reference: dict[str, Any], record: dict[str, Any]) -> di
     identity = proof["identityPredicates"]
     if view["id"] != f'csharp-specialized:{record["id"]}:{view["codeSha256"]}:{identity["Projectile.type"]}:{identity["Projectile.aiStyle"]}':
         return None
-    edges = _edge_index(proof["selectedEdges"])
+    edges = _identity_edge_index(proof["selectedEdges"])
     removed = proof["removedGuards"]
     if (not edges or not isinstance(removed, list) or not removed
             or any(not _integer(at) or at not in edges for at in removed)):
@@ -707,18 +712,17 @@ def _specialized_record(reference: dict[str, Any], record: dict[str, Any]) -> di
         if ("identitySelectionUnavailable" in graph or not isinstance(selected, dict)
                 or "identitySelectionUnavailable" in selected
                 or _certificate(selected) != _certificate(record)
-                or ("metadataToken" in selected) != ("metadataToken" in graph)
-                or not _token_matches(selected, record)):
+                or not _same_graph_token(selected, graph)):
             return None
         if "identitySelection" not in selected:
             continue  # Companion effect slices may share the root's proof.
         receipt = selected["identitySelection"]
         if (not _known_identity_receipt_fields(receipt) or receipt["source"] != "certified_receiver_identity_cfg"
                 or type(receipt["version"]) is not int or receipt["version"] != 1
-                or not _identity(receipt["identityPredicates"])
-                or any(receipt[key] != proof[key] for key in ("identityPredicates", "scope"))):
+                or not _same_projectile_identity(receipt["identityPredicates"], identity)
+                or receipt["scope"] != proof["scope"]):
             return None
-        selected_edges = _edge_index(receipt["selectedEdges"])
+        selected_edges = _identity_edge_index(receipt["selectedEdges"])
         if selected_edges is None or any(edges.get(at) != edge for at, edge in selected_edges.items()):
             return None
         witnessed.update(selected_edges)
@@ -742,7 +746,11 @@ def _specialized_record(reference: dict[str, Any], record: dict[str, Any]) -> di
         elif (set(row) != {"ilOffset", "startLine", "endLine"} or not _integer(row["startLine"])
               or not _integer(row["endLine"]) or not 1 <= row["startLine"] <= row["endLine"] <= lines):
             return None
-    if view["sourceMap"] != {"kind": "il_source_locations_v1", "original": record["locations"], "specialized": locations}:
+    source_map = view["sourceMap"]
+    if (not isinstance(source_map, dict) or set(source_map) != {"kind", "original", "specialized"}
+            or source_map["kind"] != "il_source_locations_v1"
+            or not _same_source_locations(source_map["original"], record["locations"])
+            or not _same_source_locations(source_map["specialized"], locations)):
         return None
     return {**record, **{k: copy.deepcopy(view[k]) for k in ("code", "codeSha256", "coverage", "locations")},
             "identitySpecialization": {k: copy.deepcopy(proof[k]) for k in ("identityPredicates", "scope")}}
