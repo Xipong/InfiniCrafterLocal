@@ -201,13 +201,7 @@ public sealed partial class GeneratorClient
                 record["code"] = rendered.Code; record["codeSha256"] = sha;
                 record["entryCondition"] = RenderCSharp(branch.Condition, includeLocations: false).Code.Trim();
                 record["identityWitnesses"] = witnesses; record["spawnSites"] = sites;
-                record["locations"] = new JsonArray(offsets.Order().Select(offset =>
-                {
-                    var match = rendered.Locations.Where(location => location.Start <= offset && offset < location.End)
-                        .OrderBy(location => location.End - location.Start).ThenBy(location => location.EndLine - location.StartLine).FirstOrDefault();
-                    return (JsonNode?) (match is null ? new JsonObject { ["ilOffset"] = offset, ["unresolved"] = "decompiler_source_location_unavailable" }
-                        : new JsonObject { ["ilOffset"] = offset, ["startLine"] = match.StartLine, ["endLine"] = match.EndLine });
-                }).ToArray());
+                record["locations"] = MapCSharpLocations(new[] { rendered }, offsets.Order().ToArray(), cancellation);
                 records.Add(record); characters += rendered.Code.Length;
                 foreach (var row in rows) references.Add(row);
             }

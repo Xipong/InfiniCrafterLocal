@@ -289,19 +289,21 @@ public sealed partial class GeneratorClient
         string parentA = CraftParentName(a);
         string parentB = CraftParentName(b);
 
-        JsonNode payload = JsonSerializer.SerializeToNode(new
+        // Both parents are already owned JSON trees. Attach them directly
+        // instead of serializing and parsing the entire evidence twice.
+        var payload = new JsonObject
         {
-            itemA = ToWireItem(a, player, clientTooltipA),
-            itemB = ToWireItem(b, player, clientTooltipB),
-            player = player.name,
-            worldId = Main.worldID,
-            worldName = Main.worldName,
-            modVersion = InfiniCrafterLocalMod.ModVersion,
-            multiplayer = Main.netMode != NetmodeID.SinglePlayer,
-            craftInputPolicy = "base_item_stats_ignore_prefixes",
-            multiDevCraft,
-            llmProfileId = multiDevCraft ? (llmProfileId ?? "").Trim().ToLowerInvariant() : ""
-        }, WireJsonOptions)!;
+            ["itemA"] = ToWireItem(a, player, clientTooltipA),
+            ["itemB"] = ToWireItem(b, player, clientTooltipB),
+            ["player"] = player.name,
+            ["worldId"] = Main.worldID,
+            ["worldName"] = Main.worldName,
+            ["modVersion"] = InfiniCrafterLocalMod.ModVersion,
+            ["multiplayer"] = Main.netMode != NetmodeID.SinglePlayer,
+            ["craftInputPolicy"] = "base_item_stats_ignore_prefixes",
+            ["multiDevCraft"] = multiDevCraft,
+            ["llmProfileId"] = multiDevCraft ? (llmProfileId ?? "").Trim().ToLowerInvariant() : ""
+        };
 
         var request = new PreparedGenerationRequest
         {

@@ -8,7 +8,7 @@ import copy
 import hashlib
 import json
 from typing import Any
-from .csharp_source_view import _records, _certificate, _at_path, _model_source_record, _specialized_record
+from .csharp_source_view import _records, _certificate, _definition, _at_path, _model_source_record, _specialized_record
 
 POLICY = (
     "For coverage=approximate_identity_ast_method or approximate_identity_ast_regions only, certificate-matched producer C# assumes captured type/aiStyle stays stable across opaque calls. "
@@ -18,45 +18,91 @@ POLICY = (
     "Neither view proves execution or full runtime behavior. Unmatched methods, lifecycle, calls/hooks and extraction failures keep their limits."
 )
 
-def _definition(value: Any) -> tuple | None:
-    cert = _certificate(value)
-    token = value.get('metadataToken') if isinstance(value, dict) else None
-    if cert is None or type(token) is not int or token & 0xff000000 != 0x06000000 or not token & 0xffffff:
-        return None
-    return (*cert, token)
+def _unique_methods(records: list) -> dict[tuple, tuple[int, dict]]:
+    """An explicit definition cannot supply a missing token to another capture.
 
-def _bound_candidates(reference: dict, mechanics: Any, profile: dict) -> list:
-    records = _records(reference)
+    Count even refused rows before checking permission. Two conflicting rows for
+    one definition are ambiguous, not an invitation to choose the nicer one.
+    """
+    methods = {}
+    for index, record in enumerate(records):
+        cert = _certificate(record)
+        if cert is None:
+            continue
+        key = cert
+        if "metadataToken" in record:
+            methods[cert] = None  # The shorter, legacy identity is ambiguous.
+            key = _definition(record)
+            if key is None:
+                continue
+        methods[key] = None if key in methods else (index, record)
+    return {key: pair for key, pair in methods.items() if pair is not None}
+
+
+def _pruning_allowed(record: dict) -> bool:
+    # Old tokenless captures did not include these receipts. An explicit
+    # refusal or malformed receipt must not be interpreted as their absence.
+    current = "metadataToken" in record
+    if current or "identityPruning" in record:
+        receipt = record.get("identityPruning")
+        if (not isinstance(receipt, dict) or set(receipt) != {"allowed", "refusal"}
+                or receipt["allowed"] is not True or receipt["refusal"] is not None):
+            return False
+    if current or "receiverBinding" in record:
+        if record.get("receiverBinding") != "captured_actor_source_binding":
+            return False
+    code = record.get("code")
+    return (isinstance(code, str) and bool(code.strip())
+            and (not current and "codeSha256" not in record
+                 or hashlib.sha256(code.encode()).hexdigest() == record.get("codeSha256")))
+
+
+def _same_actor(reference: dict, identity: Any) -> bool:
+    predicates = reference.get("identityPredicates")
+    return (isinstance(identity, dict) and isinstance(predicates, dict)
+            and set(identity) == {"type", "aiStyle"}
+            and all(type(identity.get(key)) is int and type(predicates.get("Projectile." + key)) is int
+                    for key in ("type", "aiStyle"))
+            and predicates == {"Projectile.type": identity["type"], "Projectile.aiStyle": identity["aiStyle"]})
+
+
+def _projected_id(reference: dict, record: dict) -> str | None:
+    """All producer-owned paths must point at the same emitted body."""
+    identifier = None
+    for path in record.get("graphPaths", []):
+        if not isinstance(path, list) or not path:
+            return None
+        found = _at_path(reference, path)
+        if found is None or not isinstance(found[2], dict):
+            return None
+        target = found[2].get("nativeCSharpSourceRef")
+        if not isinstance(target, str) or identifier is not None and target != identifier:
+            return None
+        identifier = target
+    return identifier
+
+
+def _bound_candidates(reference: dict, mechanics: Any, profile: dict, *, verified: dict | None = None) -> list:
+    records = _records(reference) if verified is None else verified
     if (not records or not isinstance(mechanics, dict)
             or type(profile.get('type')) is not int or type(profile.get('aiStyle')) is not int
-            or not isinstance(reference.get('identityPredicates'), dict)
-            or set(reference['identityPredicates']) != {'Projectile.type', 'Projectile.aiStyle'}
-            or any(type(reference['identityPredicates'].get(key)) is not int for key in ('Projectile.type', 'Projectile.aiStyle'))
-            or reference['identityPredicates'] != {'Projectile.type':profile['type'],'Projectile.aiStyle':profile['aiStyle']}
-            or not isinstance(mechanics.get('identity'), dict)
-            or any(type(mechanics['identity'].get(key)) is not int for key in ('type', 'aiStyle'))
+            or not _same_actor(reference, mechanics.get('identity'))
             or mechanics.get('source') != 'native_mechanics_source' or type(mechanics.get('version')) is not int
             or mechanics['version'] != 1 or mechanics.get('identity') != {'type':profile.get('type'),'aiStyle':profile.get('aiStyle')}
             or not isinstance(mechanics.get('records'), list)):
         return []
+    methods = _unique_methods(mechanics['records'])
     bound = []
     for strict in records.values():
         definition = _definition(strict)
         coverage = {'whole_method':'approximate_identity_ast_method',
                     'conditional_ast_regions':'approximate_identity_ast_regions'}.get(strict.get('coverage'))
-        if definition is None or coverage is None:
+        if coverage is None or definition not in methods:
             continue
-        candidates = [(i,r) for i,r in enumerate(mechanics['records']) if isinstance(r,dict)
-                      and _definition(r) == definition]
-        if len(candidates) != 1:
-            continue
-        index, readable = candidates[0]
+        index, readable = methods[definition]
         if (readable.get('coverage') != coverage
-                or readable.get('receiverBinding') != 'captured_actor_source_binding'
-                or readable.get('identityPruning') != {'allowed':True,'refusal':None}
+                or not _pruning_allowed(readable)
                 or readable.get('assemblySha256') != strict.get('assemblySha256')
-                or not isinstance(readable.get('code'),str) or not readable['code'].strip()
-                or hashlib.sha256(readable['code'].encode()).hexdigest() != readable.get('codeSha256')
                 or readable.get('graphPaths') != strict.get('graphPaths')
                 or not isinstance(readable.get('unresolved'),list)
                 or any(not isinstance(v,str)for v in readable['unresolved'])):
@@ -71,36 +117,48 @@ def _bound_candidates(reference: dict, mechanics: Any, profile: dict) -> list:
     return bound
 
 
-def preferred_guarded_records(reference: dict, mechanics: Any, profile: dict) -> list[str]:
-    """Prefer source only; the canonical owner still validates all covered windows."""
-    return [strict['id'] for strict,_,_ in _bound_candidates(reference,mechanics,profile)
-            if strict['coverage'] == 'conditional_ast_regions']
+def select_author_mechanics(reference: dict, projected: dict, verified: dict, candidates: list) -> dict:
+    """Bind the producer's verified records to one concrete Author projection.
 
-
-def select_author_mechanics(reference: dict, mechanics: Any, attack: dict, profile: dict) -> dict:
-    """Return internal aliases only after binding raw and emitted representations."""
-    from .attack_tables import unpack_attack_tables
-    projected = unpack_attack_tables(attack).get('nativeCSharpSource', {})
-    emitted = projected.get('records', []) if isinstance(projected, dict) else []
-    aliases, paths, certificates = {}, [], []
-    for strict,index,readable in _bound_candidates(reference,mechanics,profile):
-        variants = [strict]
-        specialized = _specialized_record(reference, strict)
-        if specialized is not None: variants.append(specialized)
-        matches = [r for r in emitted if isinstance(r,dict) and isinstance(r.get('id'),str)
-                   and any({k:v for k,v in r.items()if k!='id'} == _model_source_record(v) for v in variants)]
-        if len(matches) != 1 or matches[0]['id'] in aliases:
+    Use the same records for readable-method aliases and strict supplements.
+    Equal source text alone cannot bind a method or choose a specialization.
+    """
+    source = projected.get('nativeCSharpSource', {})
+    emitted = source.get('records', []) if isinstance(source, dict) else []
+    by_id = {}
+    for row in emitted:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            identifier = row["id"]
+            by_id[identifier] = (None if identifier in by_id else
+                                 {k: v for k, v in row.items() if k != "id"})
+    readable = {strict["id"]: index for strict, index, _ in candidates}
+    aliases, paths, certificates, supplements = {}, [], [], []
+    for key, strict in verified.items():
+        identifier = _projected_id(projected, strict)
+        body = by_id.get(identifier)
+        specialized = _specialized_record(reference, strict) if "identitySpecialized" in strict else None
+        selected = (specialized if specialized is not None and body == _model_source_record(specialized)
+                    else strict)
+        if (key in readable and body is not None and body == _model_source_record(selected)
+                and identifier not in aliases):
+            aliases[identifier] = readable[key]
+            paths.extend(copy.deepcopy(strict["graphPaths"]))
+            certificates.append(_definition(strict))
             continue
-        aliases[matches[0]['id']] = index
-        paths.extend(copy.deepcopy(strict['graphPaths']))
-        certificates.append(_definition(strict))
-    return {'aliases':aliases,'paths':paths,'certificates':certificates}
+        # The canonical view can prefer a graph to its larger conditional C#
+        # region. Keep that verified supplement, including original IL offsets.
+        # Only the proved specialization's duplicate receipt may be omitted.
+        supplement = copy.deepcopy(selected)
+        if specialized is not None:
+            supplement.pop("identitySpecialized", None)
+        supplements.append(supplement)
+    return {"aliases": aliases, "paths": paths, "certificates": certificates, "supplements": supplements}
 
 
-def selected_diagnostics(rows: Any, paths: list) -> Any:
+def selected_diagnostics(rows: Any, paths: list, *, owned: bool = False) -> Any:
     """Keep every refusal/scope; move only the matched redundant program body."""
     if not isinstance(rows,list):return rows
-    result=copy.deepcopy(rows)
+    result = rows if owned else copy.deepcopy(rows)
     for row in result:
         if isinstance(row,dict) and row.get('path') in paths and 'selectedProgram'in row:
             program=row.pop('selectedProgram')
@@ -119,14 +177,21 @@ def strict_source_diagnostics(rows: Any, reference: dict, attack: dict,
     a same-named method, or a source superseded by the approximate policy.
     """
     from .attack_tables import unpack_attack_tables
-    from .csharp_source_view import _known_graph
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or not rows:
         return rows
-    records = _records(reference) or {}
-    projected = unpack_attack_tables(attack)
+    return strict_source_diagnostics_from_view(
+        rows, reference, unpack_attack_tables(attack), _records(reference) or {}, removed_definitions)
+
+
+def strict_source_diagnostics_from_view(rows: Any, reference: dict, projected: dict, records: dict,
+                                        removed_definitions: list, *, owned: bool = False) -> Any:
+    """Reuse the already verified source index and detached view for this profile."""
+    from .csharp_source_view import _known_graph
+    if not isinstance(rows, list) or not rows:
+        return rows
     envelope = projected.get('nativeCSharpSource', {})
     emitted = envelope.get('records', []) if isinstance(envelope, dict) else []
-    result = copy.deepcopy(rows)
+    result = rows if owned else copy.deepcopy(rows)
     for i, row in enumerate(result):
         if not isinstance(row, dict) or not isinstance(row.get('path'), list):
             continue

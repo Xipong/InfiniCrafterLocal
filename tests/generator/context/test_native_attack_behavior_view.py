@@ -83,6 +83,21 @@ def test_unsupported_syntax_or_local_alias_collision_never_partially_renames(exp
     assert program["predicates"][0]["inputs"] == ["l1@12", "0"]
 
 
+def test_late_opaque_operand_keeps_earlier_reads_and_addressed_locals_in_original_namespace():
+    source = native_reference()
+    predicates = source["motion"]["programs"][0]["predicates"]
+    predicates[0]["inputs"].append("future syntax using l1@12")
+    before = copy.deepcopy(source)
+    profile = compact_projectile_profile({"attackReference": source})
+    program = unpack_attack_tables(profile["attackReference"])["motion"]["programs"][0]
+    assert program["observations"][0]["expression"] == "set((this).Entity.velocity,(l1@12*-0.0))"
+    assert program["observations"][2]["arguments"]["target"] == "l1@12"
+    assert [use["expression"] for use in program["dependencies"]["addressed_l2"]["orderedSourceUses"]] == ["l1@12", "l1@12"]
+    assert program["predicates"][0]["inputs"] == ["l1@12", "0", "future syntax using l1@12"]
+    assert list(program["dependencies"]) == ["l1@12", "addressed_l2"]
+    assert source == before
+
+
 @pytest.mark.parametrize("text, collision", [
     ("d0", True), ("[d1]", True), ("d0.5", True), ("éd0λ", True),
     ("d01", False), ("d2", False), ("d999999", False),

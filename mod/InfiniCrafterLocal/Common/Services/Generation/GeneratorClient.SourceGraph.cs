@@ -131,7 +131,7 @@ public sealed partial class GeneratorClient
         private readonly Dictionary<string, List<(ParentSourceMethod Body, ParentSourceMethod.Value Call, SourceInvocation Invocation)>> callers = new();
         private readonly HashSet<string> edgeKeys = new(StringComparer.Ordinal);
         private readonly List<(Type Type, Type Base)> consumers = new();
-        private bool rosterRead;
+        private bool rosterRead, checkForMissingOverride;
         private int scanCount;
 
         private int Module(Module module)
@@ -302,7 +302,8 @@ public sealed partial class GeneratorClient
                 Defer(() => Hooks(global, typeof(GlobalTile), new HashSet<string>(StringComparer.Ordinal)
                     { "NearbyEffects", "PlaceInWorld", "HitWire", "CanPlace" }, "registered_GlobalTile_candidate", "placed_tile_conditions_not_evaluated"));
             if (item.TilesUnavailable) Gap("registered_GlobalTile_roster_unavailable");
-            if (nodes.Count == 0 && item.ModItem is null) Gap("no_parent_mod_override_observed; native_catalog_coverage_is_separate");
+            // GlobalItem and ModPlayer hooks have only been queued at this point.
+            checkForMissingOverride = nodes.Count == 0 && item.ModItem is null;
         }
 
         internal void ObservedBuffs(JsonNode? observation, string receiver = "npc")
@@ -836,6 +837,10 @@ public sealed partial class GeneratorClient
                 next.Admit();
                 currentNode = null;
             }
+            // Only a discovered override cancels this observation, not an
+            // unrelated native buff or an IL lookup that happened to succeed.
+            if (checkForMissingOverride && roots.Count == 0)
+                Gap("no_parent_mod_override_observed; native_catalog_coverage_is_separate");
             return SelectExport();
         }
 

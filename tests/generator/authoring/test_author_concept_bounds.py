@@ -102,3 +102,10 @@ def test_legacy_advisory_record_still_passes_full_provider_inverse_and_compiler(
     assert compiled["concept"] == expected["concept"] and compiled["realization"] == expected["realization"]
     generation = contract.author_item_generation_provider_schema()
     assert not Draft202012Validator(generation).is_valid(encoded), "fresh generation keeps a plain concept and separates player description from debug"
+
+
+def test_generation_provider_schema_is_detached_for_each_request():
+    first = contract.author_item_generation_provider_schema()
+    expected = contract.author_item_generation_provider_schema()
+    first["properties"].clear()
+    assert contract.author_item_generation_provider_schema() == expected

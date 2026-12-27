@@ -28,14 +28,6 @@ def _native(value: dict) -> bool:
             and type(value.get("version")) is int and value["version"] == 1)
 
 
-def _collision(value: Any) -> bool:
-    if isinstance(value, dict):
-        return bool(_RESERVED.intersection(value)) or any(_collision(v) for v in value.values())
-    if isinstance(value, list):
-        return any(_collision(v) for v in value)
-    return False
-
-
 def _tables(value: Any) -> Any:
     # Semantic render layers are already a named, consumer-facing view. Zipping
     # their fields back into a generic table would hide the useful layer labels.
@@ -75,7 +67,7 @@ def _walk_objects(value: Any):
 
 def _certificate(value: dict) -> tuple | None:
     # Only a literal contiguous prefix may be spliced without changing field order.
-    if tuple(value)[:3] == _CERTIFICATE and all(type(value[k]) is str for k in _CERTIFICATE):
+    if "sourceMethodSha256" in value and tuple(value)[:3] == _CERTIFICATE and all(type(value[k]) is str for k in _CERTIFICATE):
         return tuple(value[k] for k in _CERTIFICATE)
     return None
 
@@ -99,17 +91,20 @@ def _references(value: Any, certificates: dict, modules: dict) -> Any:
     return result
 
 
-def pack_attack_tables(reference: dict) -> dict:
+def pack_attack_tables(reference: dict, *, owned: bool = False) -> dict:
     """Return a detached packed source only when its complete JSON is smaller.
 
     Unknown versions/refusals and reserved-key collisions pass through unchanged.
     Sharing is exact string/tuple identity, never a method-name interpretation.
+    Pass owned=True only when the caller has already detached the input.
     """
-    original = deepcopy(reference)
-    if not _native(original) or _collision(original):
+    original = reference if owned else deepcopy(reference)
+    if not _native(original):
         return original
     cert_counts, module_counts = Counter(), Counter()
     for obj in _walk_objects(original):
+        if _RESERVED.intersection(obj):
+            return original
         cert = _certificate(obj)
         if cert is not None:
             cert_counts[cert] += 1
@@ -124,8 +119,8 @@ def pack_attack_tables(reference: dict) -> dict:
         for share_modules in (False, True) if modules else (False,):
             cert_index = {cert: n for n, cert in enumerate(certs)} if share_certs else {}
             module_index = {module: n for n, module in enumerate(modules)} if share_modules else {}
-            packed = {"encoding": _ENCODING, "legend": _LEGEND,
-                      "data": _tables(_references(original, cert_index, module_index))}
+            view = _references(original, cert_index, module_index) if cert_index or module_index else original
+            packed = {"encoding": _ENCODING, "legend": _LEGEND, "data": _tables(view)}
             if share_certs:
                 packed["certificates"] = _tables([
                     _references(dict(zip(_CERTIFICATE, cert)), {}, module_index) for cert in certs
@@ -207,7 +202,7 @@ def _decode(value: Any, certificates: list, modules: list) -> Any:
     return result
 
 
-def unpack_attack_tables(reference: dict) -> dict:
+def unpack_attack_tables(reference: dict, *, owned: bool = False) -> dict:
     """Decode independently; malformed known encodings raise ``ValueError``.
 
     Unknown encodings and raw sources/refusals are detached passthroughs. A known
@@ -215,7 +210,7 @@ def unpack_attack_tables(reference: dict) -> dict:
     or boolean pool indices. Certificates may reference modules, not certificates.
     """
     if "source" in reference or reference.get("encoding") != _ENCODING:
-        return deepcopy(reference)
+        return reference if owned else deepcopy(reference)
     # _decode rebuilds every container; copying the encoded tree first would
     # duplicate that work. Unknown leaf values are detached by _decode as well.
     original = reference

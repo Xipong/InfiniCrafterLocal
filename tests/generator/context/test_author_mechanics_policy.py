@@ -382,3 +382,16 @@ def test_actual_whole_source_handoff_drops_lookups_used_only_by_superseded_body(
     assert len(raw['item']['parentSourceGraph']['modules']) == 1
     assert item == before
     assert raw['mechanics']['source'][0]['code'] == before['directProjectileRaw']['attackReference']['nativeCSharpSource']['records'][0]['code']
+
+
+def test_whole_source_alternative_borrows_capture_without_mutating_it():
+    original = whole_method_parent()
+    saved = copy.deepcopy(original)
+    detached, expected = prepare_whole_method_author(original)
+    borrowed, choices = prepare_whole_method_author(original, borrow_unchanged=True)
+    assert choices == expected and choices
+    assert raw_parent_card_for_llm(borrowed) == raw_parent_card_for_llm(detached)
+    assert original == saved
+    # Public callers still get an independent projectile envelope.
+    detached["directProjectileRaw"]["attackReference"]["nativeCSharpSource"]["records"].clear()
+    assert original == saved
