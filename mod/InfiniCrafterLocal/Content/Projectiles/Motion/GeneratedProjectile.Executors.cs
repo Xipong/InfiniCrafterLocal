@@ -151,7 +151,14 @@ public sealed partial class GeneratedProjectile
         if (target is null) return;
         _lastTarget = target.whoAmI;
         string shotId = _entity.Targeting.ShotEntityId;
-        Vector2 direction = Projectile.DirectionTo(target.Center);
+        Vector2 aimPoint = target.Center;
+        if (_entity.Targeting.MaxLeadTicks is int limit)
+        {
+            RuntimeEntitySpec? shot = _data!.RuntimeProgram.TryGetEntity(shotId);
+            if (!RuntimeTargetingSpec.SupportsPredictiveAim(shot)) return;
+            aimPoint = NpcAimPoint(target, shot!.Spawn.SpeedPxPerTick, shot.Collision.ExtraUpdates, limit);
+        }
+        Vector2 direction = aimPoint == Projectile.Center ? Vector2.Zero : Projectile.DirectionTo(aimPoint);
         RuntimeSpawnBudget budget = _activationSpawnBudget ?? new RuntimeSpawnBudget(0);
         if (_entity.Targeting.DamageMultiplier is not float damageMultiplier)
             return;
@@ -171,38 +178,7 @@ public sealed partial class GeneratedProjectile
     }
 
     private NPC? FindFiringTarget(float range, RuntimeTargetingSpec targeting)
-    {
-        bool Admitted(NPC npc, out float score)
-        {
-            score = float.PositiveInfinity;
-            if (!npc.CanBeChasedBy(Projectile)) return false;
-            float distance = Vector2.Distance(Projectile.Center, npc.Center);
-            // Geometric admission precedes the preference discount. A previous
-            // or assigned target cannot turn a hard radius into a score radius.
-            if (targeting.HardRange == true && distance > range) return false;
-            score = npc.whoAmI == _lastTarget
-                ? distance * (1f - Math.Clamp(targeting.SameTargetBias, 0f, 0.9f))
-                : distance;
-            if (targeting.HardRange != true && score >= range) return false;
-            return targeting.RequireLineOfSight != true || Collision.CanHit(
-                Projectile.position, Projectile.width, Projectile.height, npc.position, npc.width, npc.height);
-        }
-
-        if (targeting.TargetPolicy == "player_assigned_first")
-        {
-            NPC? assigned = Projectile.OwnerMinionAttackTargetNPC;
-            if (assigned is not null && Admitted(assigned, out _)) return assigned;
-        }
-        NPC? selected = null;
-        float best = float.PositiveInfinity;
-        foreach (NPC npc in Main.ActiveNPCs)
-            if (Admitted(npc, out float score) && score < best)
-            {
-                selected = npc;
-                best = score;
-            }
-        return selected;
-    }
+        => SelectProjectileTarget(range, targeting.RequireLineOfSight == true, targeting.TargetPolicy, firing: targeting);
 
     private Player Owner()
         => Projectile.owner >= 0 && Projectile.owner < Main.maxPlayers ? Main.player[Projectile.owner] : Main.player[0];

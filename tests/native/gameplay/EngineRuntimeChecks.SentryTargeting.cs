@@ -112,6 +112,33 @@ internal static partial class EngineRuntimeChecks
         Equal(before, losCalls, "disabled LOS makes no native geometry call");
     }
 
+    private static void SentryRefusesImpossibleVolleys()
+    {
+        foreach (string conflict in new[] { "radial", "disk", "live", "pool" })
+        {
+            var data = SentryTargetingFixture();
+            var source = data.RuntimeProgram.TryGetEntity("root")!;
+            var child = data.RuntimeProgram.TryGetEntity("shot")!;
+            // The controller requests four. Child spawn.count=9 is irrelevant.
+            if (conflict == "live") child.Spawn.MaxActive = 3;
+            else if (conflict == "pool") source.Spawn.DescendantMaxActive = 3;
+            else
+            {
+                child.Spawn.SpreadRadians = 0f;
+                child.Spawn.SpeedPxPerTick = 0f;
+                child.Spawn.VelocityDistribution = new RuntimeSpawnVelocitySpec { Kind = conflict, MaxSpeedPxPerUpdate = 6f };
+                if (conflict == "radial") child.Spawn.VelocityDistribution.MinSpeedPxPerUpdate = 2f;
+            }
+            bool rejected = false;
+            try { data.RuntimeProgram.NormalizeAndValidate(); }
+            catch (System.IO.InvalidDataException ex) when (ex.Message.Contains("volley", StringComparison.Ordinal)) { rejected = true; }
+            Equal(true, rejected, "impossible firing volley refused: " + conflict);
+            if (conflict is "live" or "pool") source.Targeting.Count = 3;
+            else source.Targeting.SpreadRadians = 0;
+            data.RuntimeProgram.NormalizeAndValidate();
+        }
+    }
+
     private static void SentryVolleyUsesAuthoredCountAndSpreadAtNativeBoundary()
     {
         using var state = new SentryTargetScope();
@@ -144,6 +171,30 @@ internal static partial class EngineRuntimeChecks
         Equal(12, budget.Remaining, "unregistered native results refund unused reservation");
         observed.Clear(); root.Targeting.Count = 1; Volley();
         Equal(1, observed.Count, "single-shot mode stays single"); Equal(0f, observed[0].ToRotation(), "single shot has no fan offset");
+        // A coincident NPC can still trigger a shot that authors its own direction.
+        state.Target(0, 0f);
+        var child = data.RuntimeProgram.TryGetEntity("shot")!;
+        observed.Clear(); Volley();
+        Equal(0, observed.Count, "aimed shot skips a zero-length direction");
+        child.Spawn.Aim = "facing";
+        Volley();
+        Equal(1, observed.Count, "facing shot needs no target direction");
+        Equal(new Vector2(10f, 0f), observed[0], "literal owner facing survives overlap");
+        child.Spawn.Aim = "velocity";
+        child.Spawn.VelocityDistribution = new RuntimeSpawnVelocitySpec { Kind = "disk", MaxSpeedPxPerUpdate = 6f };
+        child.Spawn.SpeedPxPerTick = 0f;
+        child.Spawn.SpreadRadians = 0f;
+        root.Targeting.SpreadRadians = 0;
+        var random = Terraria.Main.rand;
+        try
+        {
+            Terraria.Main.rand = new Terraria.Utilities.UnifiedRandom(171);
+            observed.Clear(); Volley();
+        }
+        finally { Terraria.Main.rand = random; }
+        Equal(1, observed.Count, "disk shot needs no target direction");
+        Equal(true, float.IsFinite(observed[0].Length()) && observed[0].Length() <= 6.001f, "finite disk sample");
+        state.Target(0, 100f);
         observed.Clear(); Terraria.Main.netMode = NetmodeID.MultiplayerClient; Terraria.Main.myPlayer = 1; Volley();
         Equal(0, observed.Count, "remote projectile cannot fire or acquire owner-local budget");
         Equal(12, budget.Remaining, "remote peer preserves owner ledger");

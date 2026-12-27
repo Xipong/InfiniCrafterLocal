@@ -17,7 +17,7 @@ Author выбирает независимые компоненты, а не г�
 | Input/liveness, заряд и контакт | `set_owner_control`, `charge` с optional `releaseEffect`, `gate_contact` |
 | Геометрия и поддержание | `beam_geometry` с optional `ramp`, `lash_geometry`, `sustain_mana` |
 
-`target_and_fire` независимо выбирает цель и выпускает явно указанную child entity. Его firing target не выбирает автоматически steering target. `seek` (velocity lerp) и `homing` (ограниченный угловой поворот) — разные законы.
+`target_and_fire` выбирает цель независимо от наведения выпущенного снаряда. `seek` плавно меняет вектор скорости, а `homing` ограничивает угол поворота. [Упреждение](SENTRY_TARGETING_VOLLEY_RU.md) через `maxLeadSeconds` доступно всем трём вызовам, у `seek` только для `nearest_npc`. Приоритет `targetPolicy` задаётся отдельно у `homing` и `target_and_fire`.
 
 Attachment не создаёт owner control, lifetime, channel, arm pose или collision policy. `front_arm_pose` пишет позу; только отдельная привязка перемещает тело. `reachCurve` перемещает реальный body center и collision, не только рисунок. Несовместимые владельцы позиции отвергаются, а не разрешаются порядком calls. Always-active attachment и lash требуют `tileCollide=false`; ограниченная окном привязка допускает отдельный free-flight interval.
 

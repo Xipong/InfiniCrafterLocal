@@ -1323,6 +1323,7 @@
         "runtimeProgram.entities[].seek[].cursorLeashPx",
         "runtimeProgram.entities[].seek[].searchRangeTiles",
         "runtimeProgram.entities[].seek[].requireLineOfSight",
+        "runtimeProgram.entities[].seek[].maxLeadTicks",
         "runtimeProgram.entities[].seek[].minimumSpeed",
         "runtimeProgram.entities[].seek[].window.phase",
         "runtimeProgram.entities[].seek[].window.clock",
@@ -1361,6 +1362,16 @@
           "required": true,
           "semanticType": "bounded_text",
           "units": ""
+        },
+        "maxLeadSeconds": {
+          "enum": [],
+          "kind": "number",
+          "maximum": 3.0,
+          "minimum": 0.008333333333333333,
+          "reference": null,
+          "required": false,
+          "semanticType": "seconds",
+          "units": "seconds"
         },
         "maxSpeed": {
           "enum": [],
@@ -1449,6 +1460,14 @@
           "message": "Only cursor seek accepts a cursor leash.",
           "otherParam": "target",
           "param": "cursorLeashBlocks",
+          "target": "same_target"
+        },
+        {
+          "equals": "nearest_npc",
+          "kind": "param_only_when",
+          "message": "Only NPC seek can lead a target.",
+          "otherParam": "target",
+          "param": "maxLeadSeconds",
           "target": "same_target"
         },
         {
@@ -6157,6 +6176,8 @@
       "events": [],
       "exclusiveGroup": "",
       "finalWirePaths": [
+        "runtimeProgram.entities[].homingModifier.targetPolicy",
+        "runtimeProgram.entities[].homingModifier.maxLeadTicks",
         "runtimeProgram.entities[].homingModifier.rangeTiles",
         "runtimeProgram.entities[].homingModifier.maxTurnRadiansPerUpdate",
         "runtimeProgram.entities[].homingModifier.requireLineOfSight",
@@ -6174,6 +6195,16 @@
           "enum": [],
           "kind": "number",
           "maximum": 360.0,
+          "minimum": 0.008333333333333333,
+          "reference": null,
+          "required": false,
+          "semanticType": "seconds",
+          "units": "seconds"
+        },
+        "maxLeadSeconds": {
+          "enum": [],
+          "kind": "number",
+          "maximum": 3.0,
           "minimum": 0.008333333333333333,
           "reference": null,
           "required": false,
@@ -6220,6 +6251,23 @@
           "semanticType": "seconds",
           "units": "seconds"
         },
+        "targetPolicy": {
+          "enum": [
+            "distance_score",
+            "player_assigned_first",
+            "player_assigned_only",
+            "boss_first",
+            "lowest_life",
+            "highest_life"
+          ],
+          "kind": "string",
+          "maximum": null,
+          "minimum": null,
+          "reference": null,
+          "required": false,
+          "semanticType": "bounded_text",
+          "units": ""
+        },
         "window": {
           "enum": [],
           "kind": "union",
@@ -6232,7 +6280,7 @@
         }
       },
       "positionOwnership": "none",
-      "purpose": "After movement/turn/speed, steer at unchanged speed to the nearest chaseable NPC inside hard range; ties use NPC index. Zero velocity or no target: no steering.",
+      "purpose": "After movement/turn/speed, steer at unchanged speed to a chaseable NPC inside hard range (default nearest). Zero velocity or no target: no steering.",
       "pythonOwner": "infini_local.core.runtime_authoring.compiler::compile_runtime_program",
       "requirements": [
         {
@@ -6694,6 +6742,7 @@
         "runtimeProgram.entities[].targeting.count",
         "runtimeProgram.entities[].targeting.spreadRadians",
         "runtimeProgram.entities[].targeting.targetPolicy",
+        "runtimeProgram.entities[].targeting.maxLeadTicks",
         "runtimeProgram.entities[].targeting.requireLineOfSight",
         "runtimeProgram.entities[].targeting.hardRange"
       ],
@@ -6766,6 +6815,16 @@
           "semanticType": "bounded_text",
           "units": ""
         },
+        "maxLeadSeconds": {
+          "enum": [],
+          "kind": "number",
+          "maximum": 3.0,
+          "minimum": 0.008333333333333333,
+          "reference": null,
+          "required": false,
+          "semanticType": "seconds",
+          "units": "seconds"
+        },
         "range": {
           "enum": [],
           "kind": "number",
@@ -6831,7 +6890,11 @@
         "targetPolicy": {
           "enum": [
             "distance_score",
-            "player_assigned_first"
+            "player_assigned_first",
+            "player_assigned_only",
+            "boss_first",
+            "lowest_life",
+            "highest_life"
           ],
           "kind": "string",
           "maximum": null,
@@ -6845,7 +6908,51 @@
       "positionOwnership": "none",
       "purpose": "Acquire NPC targets and periodically spawn an authored shot entity from this entity's current position. Explicit same-entity movement executes before firing. Stationary/helper entities without movement remain stationary; free/child entities require explicit movement. Independent shot entities keep their own movement. Explicit combat bases select the child's authored stats or this projectile's current damage/knockback; the selected damage is multiplied once, without repeating player/class modifiers. Volley count/spread belong to this controller; child spawn count/spread remain independent for its other producers. Shared activation, depth and owner budgets still bound spawning. Child spawn aim=velocity consumes the acquired target direction, and position={at:activation_origin} consumes the firing entity origin; other explicit child aim/position choices remain literal.",
       "pythonOwner": "infini_local.core.runtime_authoring.compiler::compile_runtime_program",
-      "requirements": [],
+      "requirements": [
+        {
+          "anyOf": [
+            "velocity.radial",
+            "velocity.disk"
+          ],
+          "capability": "spawn",
+          "equals": 0,
+          "kind": "referenced_param_presence_requires_value",
+          "message": "Radial/disk shots own direction and require zero volley spread.",
+          "otherParam": "shotEntity",
+          "param": "spreadRadians",
+          "target": "same_target"
+        },
+        {
+          "equals": null,
+          "kind": "atomic_volley",
+          "message": "Volley must fit both source descendant_limit.maxActive and shot projectile_limit.maxActive.",
+          "otherParam": "shotEntity",
+          "param": "count",
+          "target": "same_target"
+        },
+        {
+          "anyOf": [
+            "free_projectile",
+            "child_projectile"
+          ],
+          "capability": "spawn",
+          "equals": {
+            "aim": "velocity",
+            "offsetBlocks": 0,
+            "position": {
+              "at": "activation_origin"
+            }
+          },
+          "kind": "present_param_requires_aimed_shot",
+          "message": "Lead needs a free/child shot at activation origin with zero offset, velocity aim and positive fixed speed.",
+          "nonzeroParams": [
+            "velocity.speed"
+          ],
+          "otherParam": "shotEntity",
+          "param": "maxLeadSeconds",
+          "target": "same_target"
+        }
+      ],
       "safetyLimits": "bounded by runtime program limits",
       "targetKinds": [
         "free_projectile",

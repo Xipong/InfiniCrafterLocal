@@ -1158,6 +1158,19 @@ def _hit_target_spawn_geometry() -> ParamSpec:
               semantic_type="hit_target_spawn_geometry", wire_presence_requires_receipt=True)
 
 
+_NPC_POLICY = _p(
+    "string", "Select by distance score (default), eligible owner's mark first/only, boss first, or absolute NPC life. "
+    "Apply range/LOS first. Ties use distance score then lower NPC slot.",
+    enum=("distance_score", "player_assigned_first", "player_assigned_only", "boss_first", "lowest_life", "highest_life"),
+    required=False, wire_presence_requires_receipt=True,
+)
+_MAX_LEAD = _seconds(_p(
+    "integer", "Cap lead to the earliest constant-velocity intercept using shot launch, homing current or seek desired speed. "
+    "Omission or no solution aims at current NPC center.",
+    minimum=1, maximum=180, units="ticks", required=False, wire_presence_requires_receipt=True,
+), "maxLeadTicks")
+
+
 def _motion_window(*, required: bool = False) -> ParamSpec:
     phase = _p("string", "Native latch phase; released may overlap returning.", enum=("always", "charging", "released", "outbound", "returning"), wire_name="window.phase")
     return _p("union", "Phase alone covers the whole phase. charging/released/since_release require charge; returning/since_return require return_when on this entity, never seek/arrival. Timing is all-or-none; relative clocks wait for their latch and sample step-start age.", required=required, shared_type="motionWindow", alternatives=(
@@ -1302,10 +1315,12 @@ _CAPS: list[CapabilitySpec] = [
         "cursorLeashBlocks": _motion_number("cursorLeashPx", "Optional cursor leash about owner.", 0.001, 1920, multiplier=16, units="blocks", required=False),
         "searchRange": _wire_param('searchRangeTiles', _motion_number("searchRangeTiles", "Required only for nearest NPC selection.", 0.001, 120, units="blocks", required=False)),
         "requireLineOfSight": _p("boolean", "Required only for nearest NPC selection.", required=False),
+        "maxLeadSeconds": _MAX_LEAD,
         "minSpeed": _wire_param('minimumSpeedBlocksPerSecond', _motion_number("minimumSpeed", "Desired-speed floor.", 0, 80, multiplier=16, divisor=60, updates=1, units="blocks/second", required=False)),
     }, multiplicity="many_per_target", max_per_target=2, position="velocity_or_position_controller", requirements=(
         RequirementSpec("conditional_param", param="target", any_of=("nearest_npc:searchRange", "nearest_npc:requireLineOfSight"), message="Nearest NPC selection requires both range and line-of-sight choices."),
         RequirementSpec("param_only_when", param="cursorLeashBlocks", other_param="target", equals="cursor", message="Only cursor seek accepts a cursor leash."),
+        RequirementSpec("param_only_when", param="maxLeadSeconds", other_param="target", equals="nearest_npc", message="Only NPC seek can lead a target."),
         RequirementSpec("param_only_when", param="searchRange", other_param="target", equals="nearest_npc", message="Only nearest NPC seek accepts a search range."),
         RequirementSpec("param_only_when", param="requireLineOfSight", other_param="target", equals="nearest_npc", message="Only nearest NPC seek accepts a line-of-sight choice."),
         RequirementSpec("ordered_params", param="minSpeed", other_param="maxSpeed", message="Minimum desired speed may not exceed maximum."),
@@ -1973,9 +1988,11 @@ _CAPS: list[CapabilitySpec] = [
          wire_presence_path="runtimeProgram.entities[].turnModifier", persisted_name='set_projectile_turn_modifier'),
     _cap(
         "homing",
-        "After movement/turn/speed, steer at unchanged speed to the nearest chaseable NPC inside hard range; ties use NPC index. Zero velocity or no target: no steering.",
+        "After movement/turn/speed, steer at unchanged speed to a chaseable NPC inside hard range (default nearest). Zero velocity or no target: no steering.",
         "motion_modifier", PROJECTILE_ENTITY_KIND_ORDER,
         {
+            "targetPolicy": _NPC_POLICY,
+            "maxLeadSeconds": _MAX_LEAD,
             "range": _wire_param('rangeTiles', _p("number", "Hard target radius from this projectile center", minimum=1, maximum=120, units="tiles", consumer_storage="float32")),
             "maxTurnRadiansPerSecond": _world_units(_p("number", "Maximum target turn rate, integrated over elapsed world time; stops at alignment", minimum=0.0001, maximum=3.2, units="radians/projectile update", consumer_storage="float32"), "maxTurnRadiansPerUpdate", multiplier=1, divisor=60, updates_power=1, units='radians/s'),
             "requireLineOfSight": _p("boolean", "Require native line-of-sight check between projectile/NPC boxes before selection"),
@@ -2063,10 +2080,22 @@ _CAPS.extend([
             "damageMultiplier": _p("number", "Multiply the selected damage basis exactly once; zero preserves a zero-damage child", minimum=0, maximum=4, wire_presence_requires_receipt=True),
             "count": _p("integer", "Shots per firing volley, independently of child spawn.count; 1 retains a single shot", minimum=1, maximum=4, units="projectiles/volley", required=False, default=1, neutral=1),
             "spreadRadians": _p("number", "Full symmetric fan angle for this firing volley; count=1 has zero angular offset", minimum=0, maximum=0.75, units="radians", required=False, default=0.0, neutral=0.0, consumer_storage="float32"),
-            "targetPolicy": _p("string", "distance_score selects the lowest distance score; player_assigned_first gives the owner's exact assigned NPC priority if it passes the same range/LOS filters, then uses distance score", enum=("distance_score", "player_assigned_first"), required=False, default="distance_score", neutral="distance_score"),
+            "targetPolicy": replace(_NPC_POLICY, default="distance_score", neutral="distance_score", wire_presence_requires_receipt=False),
+            "maxLeadSeconds": _MAX_LEAD,
             "requireLineOfSight": _p("boolean", "Require native line-of-sight check from this projectile hitbox to the candidate NPC hitbox for both assigned and scanned targets", required=False, default=False, neutral=False),
             "hardRange": _p("boolean", "Reject geometric distance beyond range before applying previous-target score discount; false retains the existing soft score limit", required=False, default=False, neutral=False),
         },
+        requirements=(
+            RequirementSpec("referenced_param_presence_requires_value", param="spreadRadians", other_param="shotEntity",
+                capability="spawn", any_of=("velocity.radial", "velocity.disk"), equals=0,
+                message="Radial/disk shots own direction and require zero volley spread."),
+            RequirementSpec("atomic_volley", param="count", other_param="shotEntity",
+                message="Volley must fit both source descendant_limit.maxActive and shot projectile_limit.maxActive."),
+            RequirementSpec("present_param_requires_aimed_shot", param="maxLeadSeconds", other_param="shotEntity",
+                capability="spawn", any_of=("free_projectile", "child_projectile"), nonzero_params=("velocity.speed",),
+                equals={"position": {"at": "activation_origin"}, "aim": "velocity", "offsetBlocks": 0},
+                message="Lead needs a free/child shot at activation origin with zero offset, velocity aim and positive fixed speed."),
+        ),
         component_slot="controller",
         authority="owner_execute_sync",
         exclusive_group="controller",
@@ -2691,6 +2720,13 @@ def _derived_requirements(cap: CapabilitySpec) -> tuple[RequirementSpec, ...]:
     return ()
 
 
+def _positive_leaf(params: Mapping[str, Any], name: str) -> bool:
+    value: Any = params
+    for part in name.split("."):
+        value = value.get(part) if isinstance(value, Mapping) else None
+    return type(value) in (int, float) and value > 0
+
+
 def referenced_entity_requirement_satisfied(
     requirement: RequirementSpec,
     entity_id: str,
@@ -2701,13 +2737,15 @@ def referenced_entity_requirement_satisfied(
                if row.get("fn") == requirement.capability]
     if requirement.kind == "referenced_entity_without_capability":
         return not matches
-    if requirement.kind != "referenced_entity_capability_params":
+    if requirement.kind not in {"referenced_entity_capability_params", "present_param_requires_aimed_shot"}:
         raise ValueError(f"unsupported entity reference requirement {requirement.kind!r}")
     required_cap = CAPABILITY_REGISTRY.get(requirement.capability)
     if required_cap is None or len(matches) != 1 or not isinstance(requirement.equals, Mapping):
         return False
     params = matches[0].get("params")
     if not isinstance(params, Mapping):
+        return False
+    if not all(_positive_leaf(params, name) for name in requirement.nonzero_params):
         return False
     for name, expected in requirement.equals.items():
         if name not in params or name not in required_cap.params:
@@ -2876,7 +2914,11 @@ def _enrich_capability(cap: CapabilitySpec) -> CapabilitySpec:
         dependencies=tuple(dict.fromkeys(
             requirement.capability
             for requirement in requirements
-            if requirement.capability and requirement.kind not in {"capability_param_absent", "present_param_forbids_capability", "referenced_entity_capability_params", "referenced_entity_without_capability", "referenced_param_presence_requires_value"}
+            if requirement.capability and requirement.kind not in {
+                "capability_param_absent", "present_param_forbids_capability",
+                "referenced_entity_capability_params", "referenced_entity_without_capability",
+                "referenced_param_presence_requires_value", "present_param_requires_aimed_shot",
+            }
         )),
         conflicts=(f"exclusive_group:{cap.exclusive_group}",) if cap.exclusive_group else (),
     )

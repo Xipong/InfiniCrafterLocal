@@ -39,6 +39,8 @@ KNOWN_REQUIREMENT_KINDS = frozenset({
     "present_param_forbids_capability",
     "present_params_forbid_item_capability_when_active_spawn",
     "referenced_param_presence_requires_value",
+    "atomic_volley",
+    "present_param_requires_aimed_shot",
     "param_requires_target_kind",
     "capability_absent",
     "capability_present",

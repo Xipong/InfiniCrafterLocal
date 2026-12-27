@@ -2962,6 +2962,18 @@
                     "type": "boolean",
                     "x-infini-semanticType": "bounded_text"
                   },
+                  "maxLeadSeconds": {
+                    "description": "World duration (seconds); shared nearest-tick rounding applies. Native consumer: Cap lead to the earliest constant-velocity intercept using shot launch, homing current or seek desired speed. Omission or no solution aims at current NPC center.",
+                    "maximum": 3.0,
+                    "minimum": 0.008333333333333333,
+                    "type": "number",
+                    "x-infini-authorProjection": {
+                      "nonzeroMustRemainNonzero": true,
+                      "secondsRounding": "nearest world tick (60/s); half-tick ties UP"
+                    },
+                    "x-infini-semanticType": "seconds",
+                    "x-infini-units": "seconds"
+                  },
                   "maxSpeed": {
                     "description": "Author units: blocks/second. Native consumer: Positive desired speed.",
                     "maximum": 1800.0,
@@ -8534,6 +8546,18 @@
                         "x-infini-semanticType": "seconds",
                         "x-infini-units": "seconds"
                       },
+                      "maxLeadSeconds": {
+                        "description": "World duration (seconds); shared nearest-tick rounding applies. Native consumer: Cap lead to the earliest constant-velocity intercept using shot launch, homing current or seek desired speed. Omission or no solution aims at current NPC center.",
+                        "maximum": 3.0,
+                        "minimum": 0.008333333333333333,
+                        "type": "number",
+                        "x-infini-authorProjection": {
+                          "nonzeroMustRemainNonzero": true,
+                          "secondsRounding": "nearest world tick (60/s); half-tick ties UP"
+                        },
+                        "x-infini-semanticType": "seconds",
+                        "x-infini-units": "seconds"
+                      },
                       "maxTurnRadiansPerSecond": {
                         "description": "Author units: radians/s. Native consumer: Maximum target turn rate, integrated over elapsed world time; stops at alignment",
                         "maximum": 1152.0,
@@ -8609,6 +8633,19 @@
                         "x-infini-semanticType": "seconds",
                         "x-infini-units": "seconds"
                       },
+                      "targetPolicy": {
+                        "description": "Select by distance score (default), eligible owner's mark first/only, boss first, or absolute NPC life. Apply range/LOS first. Ties use distance score then lower NPC slot.",
+                        "enum": [
+                          "distance_score",
+                          "player_assigned_first",
+                          "player_assigned_only",
+                          "boss_first",
+                          "lowest_life",
+                          "highest_life"
+                        ],
+                        "type": "string",
+                        "x-infini-semanticType": "bounded_text"
+                      },
                       "window": {
                         "$ref": "#/$defs/motionWindow"
                       }
@@ -8625,6 +8662,18 @@
                   {
                     "additionalProperties": false,
                     "properties": {
+                      "maxLeadSeconds": {
+                        "description": "World duration (seconds); shared nearest-tick rounding applies. Native consumer: Cap lead to the earliest constant-velocity intercept using shot launch, homing current or seek desired speed. Omission or no solution aims at current NPC center.",
+                        "maximum": 3.0,
+                        "minimum": 0.008333333333333333,
+                        "type": "number",
+                        "x-infini-authorProjection": {
+                          "nonzeroMustRemainNonzero": true,
+                          "secondsRounding": "nearest world tick (60/s); half-tick ties UP"
+                        },
+                        "x-infini-semanticType": "seconds",
+                        "x-infini-units": "seconds"
+                      },
                       "maxTurnRadiansPerSecond": {
                         "description": "Author units: radians/s. Native consumer: Maximum target turn rate, integrated over elapsed world time; stops at alignment",
                         "maximum": 1152.0,
@@ -8688,6 +8737,19 @@
                         "type": "boolean",
                         "x-infini-semanticType": "bounded_text"
                       },
+                      "targetPolicy": {
+                        "description": "Select by distance score (default), eligible owner's mark first/only, boss first, or absolute NPC life. Apply range/LOS first. Ties use distance score then lower NPC slot.",
+                        "enum": [
+                          "distance_score",
+                          "player_assigned_first",
+                          "player_assigned_only",
+                          "boss_first",
+                          "lowest_life",
+                          "highest_life"
+                        ],
+                        "type": "string",
+                        "x-infini-semanticType": "bounded_text"
+                      },
                       "window": {
                         "$ref": "#/$defs/motionWindow"
                       }
@@ -8703,6 +8765,18 @@
                   {
                     "additionalProperties": false,
                     "properties": {
+                      "maxLeadSeconds": {
+                        "description": "World duration (seconds); shared nearest-tick rounding applies. Native consumer: Cap lead to the earliest constant-velocity intercept using shot launch, homing current or seek desired speed. Omission or no solution aims at current NPC center.",
+                        "maximum": 3.0,
+                        "minimum": 0.008333333333333333,
+                        "type": "number",
+                        "x-infini-authorProjection": {
+                          "nonzeroMustRemainNonzero": true,
+                          "secondsRounding": "nearest world tick (60/s); half-tick ties UP"
+                        },
+                        "x-infini-semanticType": "seconds",
+                        "x-infini-units": "seconds"
+                      },
                       "maxTurnRadiansPerSecond": {
                         "description": "Author units: radians/s. Native consumer: Maximum target turn rate, integrated over elapsed world time; stops at alignment",
                         "maximum": 1152.0,
@@ -8764,6 +8838,19 @@
                       "requireLineOfSight": {
                         "description": "Require native line-of-sight check between projectile/NPC boxes before selection",
                         "type": "boolean",
+                        "x-infini-semanticType": "bounded_text"
+                      },
+                      "targetPolicy": {
+                        "description": "Select by distance score (default), eligible owner's mark first/only, boss first, or absolute NPC life. Apply range/LOS first. Ties use distance score then lower NPC slot.",
+                        "enum": [
+                          "distance_score",
+                          "player_assigned_first",
+                          "player_assigned_only",
+                          "boss_first",
+                          "lowest_life",
+                          "highest_life"
+                        ],
+                        "type": "string",
                         "x-infini-semanticType": "bounded_text"
                       }
                     },
@@ -9498,6 +9585,18 @@
                     "type": "string",
                     "x-infini-semanticType": "bounded_text"
                   },
+                  "maxLeadSeconds": {
+                    "description": "World duration (seconds); shared nearest-tick rounding applies. Native consumer: Cap lead to the earliest constant-velocity intercept using shot launch, homing current or seek desired speed. Omission or no solution aims at current NPC center.",
+                    "maximum": 3.0,
+                    "minimum": 0.008333333333333333,
+                    "type": "number",
+                    "x-infini-authorProjection": {
+                      "nonzeroMustRemainNonzero": true,
+                      "secondsRounding": "nearest world tick (60/s); half-tick ties UP"
+                    },
+                    "x-infini-semanticType": "seconds",
+                    "x-infini-units": "seconds"
+                  },
                   "range": {
                     "description": "Target range: hard geometric maximum when hardRange=true; otherwise previous target may be chosen outside it after distance discount",
                     "maximum": 120,
@@ -9558,10 +9657,14 @@
                   },
                   "targetPolicy": {
                     "default": "distance_score",
-                    "description": "distance_score selects the lowest distance score; player_assigned_first gives the owner's exact assigned NPC priority if it passes the same range/LOS filters, then uses distance score",
+                    "description": "Select by distance score (default), eligible owner's mark first/only, boss first, or absolute NPC life. Apply range/LOS first. Ties use distance score then lower NPC slot.",
                     "enum": [
                       "distance_score",
-                      "player_assigned_first"
+                      "player_assigned_first",
+                      "player_assigned_only",
+                      "boss_first",
+                      "lowest_life",
+                      "highest_life"
                     ],
                     "type": "string",
                     "x-infini-neutral": "distance_score",

@@ -342,6 +342,13 @@ public sealed class RuntimeSeekSpec : RuntimeWindowedMotionSpec
         get => _requireLineOfSight;
         set => _requireLineOfSight = value ?? throw new InvalidDataException("present RequireLineOfSight cannot be null");
     }
+    private int? _maxLeadTicks;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaxLeadTicks
+    {
+        get => _maxLeadTicks;
+        set => _maxLeadTicks = RuntimeTargetingSpec.RequireLeadTicks(value);
+    }
     private float? _minimumSpeed;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonConverter(typeof(RuntimeMotionNumbers.OptionalNonnegativeSpeed))]
@@ -360,7 +367,7 @@ public sealed class RuntimeSeekSpec : RuntimeWindowedMotionSpec
         if (MinimumSpeed.HasValue) RuntimeMotionAdmission.Range(MinimumSpeed.Value, 0d, 80d);
         RuntimeMotionAdmission.Choice(Target, "owner_center", "owner_mounted", "cursor", "nearest_npc");
         if ((Target == "nearest_npc") != (SearchRangeTiles.HasValue && RequireLineOfSight.HasValue)
-            || Target != "nearest_npc" && (SearchRangeTiles.HasValue || RequireLineOfSight.HasValue)
+            || Target != "nearest_npc" && (SearchRangeTiles.HasValue || RequireLineOfSight.HasValue || MaxLeadTicks.HasValue)
             || CursorLeashPx.HasValue && Target != "cursor" || MinimumSpeed > MaxSpeed)
             throw new InvalidDataException("seek requires exact target-specific fields and minimumSpeed <= maxSpeed");
     }

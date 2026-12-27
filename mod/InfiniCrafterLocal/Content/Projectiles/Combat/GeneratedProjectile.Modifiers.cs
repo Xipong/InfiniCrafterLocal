@@ -36,10 +36,10 @@ public sealed partial class GeneratedProjectile
             || !InfiniRuntimeAuthority.ShouldRunProjectileGameplay(Projectile)) return;
         float speed = Projectile.velocity.Length();
         if (speed <= 0f || !float.IsFinite(speed)) return;
-        NPC? target = ResolveMotionNpc(homing.RangeTiles * 16f, homing.RequireLineOfSight);
-        float bestDistanceSquared = target is null ? 0f : Vector2.DistanceSquared(Projectile.Center, target.Center);
-        if (target is null || bestDistanceSquared <= 0f) return;
-        float angle = MathHelper.WrapAngle((target.Center - Projectile.Center).ToRotation() - Projectile.velocity.ToRotation());
+        NPC? target = SelectProjectileTarget(homing.RangeTiles * 16f, homing.RequireLineOfSight, homing.TargetPolicy);
+        if (target is null) return;
+        Vector2 aimPoint = NpcAimPoint(target, speed, Projectile.extraUpdates, homing.MaxLeadTicks);
+        float angle = MathHelper.WrapAngle((aimPoint - Projectile.Center).ToRotation() - Projectile.velocity.ToRotation());
         float turn = Math.Clamp(angle, -homing.MaxTurnRadiansPerUpdate, homing.MaxTurnRadiansPerUpdate);
         RotateVelocity(turn);
         if (turn != 0f) Projectile.netUpdate = true;

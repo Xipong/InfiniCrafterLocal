@@ -85,8 +85,15 @@ public sealed class RuntimeProgramSpec
         if (Bindings.Length > InfiniRuntimeLimits.MaxRuntimeBindings)
             throw new InvalidDataException($"runtimeProgram.bindings exceeds {InfiniRuntimeLimits.MaxRuntimeBindings}");
 
-        // Both reference adapters inspect original typed source fields before
-        // retained v5 normalization can lowercase, clamp or default them.
+        // Inspect original references before retained v5 normalization can
+        // lowercase, clamp or default an incompatible launch transform.
+        foreach (RuntimeEntitySpec? source in Entities)
+        {
+            if (source?.Targeting is not { MaxLeadTicks: not null } targeting) continue;
+            var shot = Entities.FirstOrDefault(row => row?.Id == targeting.ShotEntityId);
+            if (!RuntimeTargetingSpec.SupportsPredictiveAim(shot))
+                throw new InvalidDataException("predictive aim requires a moving shot at the firing center with positive constant velocity");
+        }
         foreach (RuntimeEntitySpec? source in Entities)
         foreach (RuntimeEventActionSpec? action in source?.Events ?? Array.Empty<RuntimeEventActionSpec>())
         {
@@ -280,6 +287,14 @@ public sealed class RuntimeProgramSpec
                 RuntimeEntitySpec? shot = TryGetEntity(entity.Targeting.ShotEntityId);
                 if (shot is null || !shot.IsProjectileEntity)
                     throw new InvalidDataException($"entity '{entity.Id}' targets invalid shot entity '{entity.Targeting.ShotEntityId}'");
+                if (entity.Controller.Code == RuntimeControllerCode.TargetAndFire)
+                {
+                    int count = entity.Targeting.Count ?? 1;
+                    if (count > shot.Spawn.MaxActive || count > entity.Spawn.DescendantMaxActive)
+                        throw new InvalidDataException("firing volley exceeds a permanent projectile or descendant limit");
+                    if (!shot.Spawn.AcceptsEmissionSpread((float)(entity.Targeting.SpreadRadians ?? 0d)))
+                        throw new InvalidDataException("firing volley cannot apply a fan spread to radial or disk velocity");
+                }
                 graph[entity.Id].Add(shot.Id);
             }
             if (entity.Controller.Code == RuntimeControllerCode.TargetAndFire
@@ -331,7 +346,9 @@ public sealed class RuntimeProgramSpec
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
         string key = id.Trim();
-        return Entities.FirstOrDefault(x => x is not null && string.Equals(x.Id, key, StringComparison.Ordinal));
+        foreach (var entity in Entities)
+            if (entity is not null && string.Equals(entity.Id, key, StringComparison.Ordinal)) return entity;
+        return null;
     }
 
     public RuntimeBindingSpec? BindingForInput(string input)
@@ -1328,10 +1345,25 @@ public sealed class RuntimeHomingModifierSpec : RuntimeTimedModifierSpec
     [JsonConverter(typeof(MaxTurnRadiansPerUpdateJsonConverter))]
     [JsonRequired] public float MaxTurnRadiansPerUpdate { get; set; }
     [JsonRequired] public bool RequireLineOfSight { get; set; }
+    private int? _maxLeadTicks;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaxLeadTicks
+    {
+        get => _maxLeadTicks;
+        set => _maxLeadTicks = RuntimeTargetingSpec.RequireLeadTicks(value);
+    }
+    private string? _targetPolicy;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TargetPolicy
+    {
+        get => _targetPolicy;
+        set => _targetPolicy = value ?? throw new InvalidDataException("present homing targetPolicy cannot be null");
+    }
     public override void Validate()
     {
         base.Validate();
         RuntimeModifierClock.RequireRange(RangeTiles, 1f, 120f);
+        RuntimeTargetingSpec.ValidatePolicy(TargetPolicy);
         RuntimeModifierClock.RequireRange(MaxTurnRadiansPerUpdate, 0.0001f, 3.2f);
     }
 }
@@ -1550,8 +1582,30 @@ public sealed class RuntimeTargetingSpec
         get => _hardRange;
         set => _hardRange = value ?? throw new InvalidDataException("present targeting hard range must be boolean");
     }
+    private int? _maxLeadTicks;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaxLeadTicks
+    {
+        get => _maxLeadTicks;
+        set => _maxLeadTicks = RuntimeTargetingSpec.RequireLeadTicks(value);
+    }
+
+    internal static int RequireLeadTicks(int? value) => value is >= 1 and <= 180
+        ? value.Value : throw new InvalidDataException("maxLeadTicks must be an integer from 1 to 180");
+
+    internal static void ValidatePolicy(string? policy)
+    {
+        if (policy is not (null or "distance_score" or "player_assigned_first" or "player_assigned_only"
+            or "boss_first" or "lowest_life" or "highest_life"))
+            throw new InvalidDataException("unknown NPC target policy");
+    }
+
+    internal static bool SupportsPredictiveAim(RuntimeEntitySpec? shot)
+        => RuntimeEventActionSpec.SupportsTargetEmission(shot)
+            && shot!.Spawn.VelocityDistribution is null && shot.Spawn.SpeedPxPerTick is > 0f and <= 80f;
+
     [JsonIgnore] public bool HasVolleyOptions => Count.HasValue || SpreadRadians.HasValue
-        || TargetPolicy is not null || RequireLineOfSight.HasValue || HardRange.HasValue;
+        || TargetPolicy is not null || RequireLineOfSight.HasValue || HardRange.HasValue || MaxLeadTicks.HasValue;
     public void Normalize()
     {
         ShotEntityId = RuntimeText.IdOptional(ShotEntityId);
@@ -1563,9 +1617,9 @@ public sealed class RuntimeTargetingSpec
         if (SpreadRadians is < 0d or > 0.75d)
             throw new InvalidDataException("targeting spread is outside explicit accepted bounds");
         if (SpreadRadians.HasValue && (!double.IsFinite(SpreadRadians.Value)
-            || SpreadRadians != 0d && (float)SpreadRadians.Value == 0f)
-            || TargetPolicy is not null and not ("distance_score" or "player_assigned_first"))
-            throw new InvalidDataException("targeting volley/policy is outside explicit accepted bounds");
+            || SpreadRadians != 0d && (float)SpreadRadians.Value == 0f))
+            throw new InvalidDataException("targeting volley is outside explicit accepted bounds");
+        ValidatePolicy(TargetPolicy);
     }
 }
 
