@@ -40,6 +40,10 @@ Source owners: [executor](../../../generator/infini_local/pipelines/images/stage
 
 Приватный immutable request разделяет logical asset ID, audit role, processing role, canvas/topology и конечную publication policy. Result содержит committed path, raw path, technical score, final prompt, validation/attempt receipts и failure phase. Это технические структуры Python, не новый LLM output, asset registry, VM или система callbacks.
 
+Иконка, отдельный PNG снаряда и слой экипировки получают один ориентир по цветам и материалам `itemPaletteReference` из принятой палитры предмета. У каждого остаются собственные описание, форма, цвета и точка хвата. Ассеты можно запекать параллельно. Маски и полосы VFX сохраняют свои указания по цвету, включая белые маски для окрашивания в игре. При сокращении палитры жёсткого спрайта полностью прозрачные пиксели внутри силуэта не расходуют лимит цветов.
+
+Режим `prompt_only` сохраняет весь подготовленный запрос, включая выбранный стиль. При техническом повторе Z-Image сохраняет буквальные детали рисунка, например сетку заклёпок 2×3. При нехватке места первым сокращается дополнительный текст повтора. Палитра и координаты кадра передаются один раз вне этого лимита.
+
 У каждой invocation и попытки свой private `output_dir` в `images/worlds/<мир>/<предмет>/diagnostics`, вне индексируемой папки `final`. Этот путь явно передаётся backend/postprocess/stages/refit; module-global directories не переключаются. Backend gate не расширяется на CPU/postprocess/publication.
 
 Backend logical IDs и retry suffixes, ComfyUI `{{SPRITE_ID}}`, authored prompts и seed policy не меняются ради изоляции файлов. У VFX сохраняется прежний nonce/digest, уже передававшийся backend. Custom ComfyUI workflow может сам выбирать remote SaveImage filenames: локальная изоляция не обещает изменить его remote storage.
