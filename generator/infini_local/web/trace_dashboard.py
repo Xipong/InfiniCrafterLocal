@@ -48,7 +48,10 @@ def render_trace_snapshot_html(snap: dict[str, Any], *, app_version: str, trace_
     ])
     pipeline = snap.get("pipeline") if isinstance(snap.get("pipeline"), dict) else {}
     sdcpp = snap.get("sdcpp") if isinstance(snap.get("sdcpp"), dict) else {}
-    sdcpp_keys = ["serverUrl", "serverAlive", "serverConfigured", "serverAutostart", "showConsole", "logFile", "lastCommand", "lastStartError", "lastExit", "logTail"]
+    sdcpp_keys = [
+        "serverUrl", "serverAlive", "serverConfigured", "autostart", "processLifecycle",
+        "lastProbe", "lastTxt2Img", "showConsole", "logFile", "lastStartError", "lastExit", "logTail",
+    ]
     cards = []
     cards.append('<section class="card"><h2>Pipeline</h2>' + table_for(pipeline) + '</section>')
     cards.append('<section class="card"><h2>sd.cpp / Z-Image</h2>' + table_for(sdcpp, sdcpp_keys) + '</section>')

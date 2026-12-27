@@ -575,6 +575,41 @@ def test_visual_doctor_checks_selected_backend_ownership(monkeypatch,
         assert checks["sdcpp_alive"]["ok"] is alive
 
 
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_visual_doctor_reports_the_completed_probe_without_an_extra_request(tmp_path, monkeypatch, succeeds):
+    routes = utility_routes(tmp_path, monkeypatch)
+    existing = tmp_path / ".infini_write_probe"
+    existing.write_bytes(b"unrelated data")
+    monkeypatch.setattr(routes, "health_payload", lambda: {
+        "imageBackend": "sdcpp", "visualRequireItemSprite": True, "pillowAvailable": True,
+    })
+    calls = []
+    current = {"autostart": False, "serverAlive": False, "serverUrl": "http://127.0.0.1:7861", "lastTxt2Img": {}}
+    outcome = {"outcome": "delivered" if succeeds else "failed", "pathIndex": 2,
+               "style": "sdcpp", "attempts": 4, "preference": "none"}
+
+    def generate(**kwargs):
+        calls.append("generate")
+        current.update(serverAlive=True, lastTxt2Img=outcome)
+        if not succeeds:
+            raise RuntimeError("fixture rejection")
+        return {"ok": True}
+
+    def snapshot(**kwargs):
+        calls.append("snapshot")
+        return current.copy()
+
+    monkeypatch.setattr(routes, "_visual_probe_payload", generate)
+    monkeypatch.setattr(routes, "sdcpp_debug_snapshot", snapshot)
+    result = routes.visual_doctor_payload("/visual_doctor.json?probe=1")
+    assert result["sdcpp"]["lastTxt2Img"] == outcome
+    assert [row["ok"] for row in result["checks"] if row["name"] == "sdcpp_alive"] == [True]
+    assert result["ok"] is result["probe"]["ok"] is succeeds
+    assert calls == ["generate", "snapshot"]
+    assert existing.read_bytes() == b"unrelated data"
+    assert list(tmp_path.iterdir()) == [existing]
+
+
 @pytest.mark.parametrize("mutation", ["replace", "truncate"])
 def test_asset_response_pins_open_handle_and_bounds_body(tmp_path, monkeypatch, mutation):
     from infini_local.web import server_utility_routes as routes_module

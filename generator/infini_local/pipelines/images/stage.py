@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import copy_context
 import hashlib
@@ -13,11 +13,14 @@ import uuid
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
+from threading import Event
 from typing import Any
 from urllib.error import HTTPError
 
 from infini_local.core.http_io import HttpDeadlineExceeded
-from infini_local.core.images.errors import ImageBackendError, ImageBackendConfigurationError
+from infini_local.core.images.errors import (
+    IMAGE_BATCH_CANCELLED, ImageBackendError, ImageBackendConfigurationError, raise_if_image_cancelled,
+)
 from infini_local.core.item_identity_tools import safe_file_part
 from infini_local.core.config_bootstrap import SPRITE_DIR, WORLD_RECIPES_DIR
 from infini_local.core.runtime_authoring.capability_registry import VISUAL_ROLE_BY_ENTITY_KIND
@@ -102,6 +105,8 @@ def _generate_backend_image(
     if config_error:
         raise ImageBackendConfigurationError(config_error)
     with IMAGE_GENERATION_GATE.slot():
+        # A different craft may have held every slot when this batch closed.
+        raise_if_image_cancelled()
         if IMAGE_BACKEND == "a1111":
             return generate_a1111(prompt, negative, asset_id, canvas, output_dir=output_dir)
         if IMAGE_BACKEND == "comfyui":
@@ -351,7 +356,7 @@ def _execute_image_request(data: dict[str, Any], request: _ImageRequest) -> _Ima
     """The sole budget → generate → process → validate/refit → commit lifecycle."""
     result = _ImageResult(final_prompt=request.prompt if request.final_frame_clause else truncate_prompt_at_boundary(request.prompt, 1800))
     attempts: list[dict[str, Any]] = []
-    retry_validation: dict[str, Any] = {}
+    retry_validation: dict[str, Any] | None = None
     if IMAGE_BACKEND == "off":
         return replace(result, status="prompt_only")
     config_error = _backend_configuration_error()
@@ -381,16 +386,17 @@ def _execute_image_request(data: dict[str, Any], request: _ImageRequest) -> _Ima
     if request.preserve_frame:
         process_kwargs["preserve_frame"] = True
     last_path = ""
-    terminal = False
+    prompt = request.prompt
     for attempt in range(max(1, int(SPRITE_RETRIES) + 1)):
+        raise_if_image_cancelled()
         if nonce:
             identity = f"{request.logical_asset_id}\0{nonce}\0{attempt}".encode("utf-8")
             attempt_id = "infini_vfx_job_" + hashlib.sha256(identity).hexdigest()
         else:
             attempt_id = request.logical_asset_id if attempt == 0 else f"{request.logical_asset_id}_retry{attempt}"
-        if attempt == 0:
-            prompt = request.prompt
-        else:
+        # Only a returned image can justify a composition correction. A
+        # transport retry repeats the last prompt, including any prior guidance.
+        if retry_validation is not None:
             retry_source = request.prompt
             guidance = image_generation_prompt_suffix()
             if request.final_frame_clause:
@@ -425,8 +431,9 @@ def _execute_image_request(data: dict[str, Any], request: _ImageRequest) -> _Ima
                     "attempt": attempt, "role": request.audit_role}, observer):
                 raw_path = _generate_backend_image(data, prompt=prompt, negative=request.negative,
                     asset_id=attempt_id, canvas=request.canvas, role=request.processing_role, output_dir=output_dir)
+            raise_if_image_cancelled()
             if not raw_path or not Path(raw_path).exists():
-                retry_validation = {}
+                retry_validation = None
                 attempts.append({"attempt": attempt, "ok": False, "status": "no_raw_image"})
                 if request.policy is _PublicationPolicy.ITEM:
                     trace_event("step", "IMAGE:item", "no raw image returned", {"assetId": request.logical_asset_id, "attempt": attempt, "backend": IMAGE_BACKEND})
@@ -461,6 +468,7 @@ def _execute_image_request(data: dict[str, Any], request: _ImageRequest) -> _Ima
             last_path = final
             result = replace(result, raw_path=str(Path(raw_path).resolve()), technical_score=row["score"], validation=validation)
             if validation.get("ok") or not sprite_validation_fatal(validation):
+                raise_if_image_cancelled()
                 phase = "publication"
                 published = (_publish_vfx_png(data, request.audit_role.removeprefix("vfx:"), final) if required_vfx
                              else _publish_image_png(request.publication_identity, final, data=data, role=request.audit_role))
@@ -472,6 +480,8 @@ def _execute_image_request(data: dict[str, Any], request: _ImageRequest) -> _Ima
                 })
                 result = replace(result, public_path=published, status=status, error="", failure_phase="")
                 return _finish_image_request(data, request, result, attempts)
+        except CancelledError:
+            raise
         except Exception as exc:
             if phase == "backend" and isinstance(exc, HTTPError):
                 rejected = exc
@@ -485,8 +495,9 @@ def _execute_image_request(data: dict[str, Any], request: _ImageRequest) -> _Ima
                 exc = exc.__cause__
             # Raw contract failures happen before final validation. Carry their
             # exact reason into retry guidance, not a previous PNG's report.
-            retry_validation = ({"ok": False, "reasons": [str(exc).partition(":")[0]], "role": request.processing_role}
-                                if isinstance(exc, (RawSpriteBackgroundError, RawSpriteFrameError)) else {})
+            retry_validation = {} if raw_path else None
+            if isinstance(exc, (RawSpriteBackgroundError, RawSpriteFrameError)):
+                retry_validation = {"ok": False, "reasons": [str(exc).partition(":")[0]], "role": request.processing_role}
             failure = {"attempt": attempt, "ok": False, "error": repr(exc), "phase": phase}
             if raw_path:
                 failure["raw"] = raw_path
@@ -502,20 +513,16 @@ def _execute_image_request(data: dict[str, Any], request: _ImageRequest) -> _Ima
             if ((isinstance(exc, ImageBackendError) and not exc.retryable)
                     or isinstance(exc, (CodexError, ImageOutputIOError, HttpDeadlineExceeded)) or phase == "publication"
                     or (isinstance(exc, OSError) and phase in {"processing", "projection"})):
-                terminal = True
+                break
+            if phase == "projection":
+                # The immutable PNG is already committed. Preserve the existing
+                # non-I/O runtime warning policy without publishing or paying twice.
+                if request.policy is _PublicationPolicy.RUNTIME_ASSET:
+                    result = replace(result, public_path=published, status="generated_warn_invalid", failure_phase="", late_warning=True)
+                    return _finish_image_request(data, request, result, attempts)
                 break
     if last_path:
         result = replace(result, discarded_path=str(Path(last_path).resolve()))
-        # Retain a technically usable processed PNG after a nonterminal tail fault;
-        # it never turns a local commit failure or VFX failure into a usable PNG.
-        if not terminal and request.policy is _PublicationPolicy.RUNTIME_ASSET and not sprite_validation_fatal(result.validation) and Path(last_path).exists():
-            try:
-                published = _publish_image_png(request.publication_identity, last_path, data=data, role=request.audit_role)
-                result = replace(result, public_path=published, status="generated_warn_invalid", failure_phase="", late_warning=True)
-                return _finish_image_request(data, request, result, attempts)
-            except OSError as exc:
-                terminal = True
-                result = replace(result, error=repr(exc), failure_phase="publication")
     if required_vfx:
         result = replace(result, technical_score=0.0)
     trace_event("error", f"IMAGE:{request.audit_role}", "sprite generation failed completely", {"assetId": request.logical_asset_id, "role": request.audit_role, "backend": IMAGE_BACKEND, "attempts": attempts})
@@ -582,7 +589,9 @@ def _independent_image_jobs(data: dict[str, Any], plan: list[dict[str, Any]], as
         yield role, (backend_role, slot["prompt"], slot_negative, slot["assetId"], slot["canvas"]), kwargs
 
 
-def _run_independent_image(job, snapshot):
+def _run_independent_image(job, snapshot, cancelled):
+    IMAGE_BATCH_CANCELLED.set(cancelled)  # Scoped to this job's copy_context().
+    raise_if_image_cancelled()
     role, args, kwargs = job
     local = copy.deepcopy(snapshot)
     # Generation writes diagnostics, never consumes historical receipts. Fresh
@@ -599,6 +608,7 @@ class _ImageBatch:
     def __init__(self, workers):
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="infini-image")
         self.futures = {}
+        self.cancelled = Event()
 
     def submit(self, data, plan):
         for future in self.futures.values():
@@ -608,7 +618,7 @@ class _ImageBatch:
         for job in _independent_image_jobs(snapshot, plan, VISUAL_ASSET_MODE):
             role = job[0]
             if role not in self.futures:
-                self.futures[role] = self.pool.submit(copy_context().run, _run_independent_image, job, snapshot)
+                self.futures[role] = self.pool.submit(copy_context().run, _run_independent_image, job, snapshot, self.cancelled)
 
     def finish(self):
         roles = {future: role for role, future in self.futures.items()}
@@ -617,6 +627,7 @@ class _ImageBatch:
     def close(self):
         # Cancel queued siblings; running HTTP calls retain provider deadlines.
         # Join before returning, including when VFX authoring itself failed.
+        self.cancelled.set()
         self.pool.shutdown(wait=True, cancel_futures=True)
 
 
@@ -748,31 +759,23 @@ def maybe_generate_visual_assets(data: dict[str, Any], pending=None) -> dict[str
             entity_visual.update({"spriteStatus": status, "spritePath": item_path, "spriteUrl": item_url, "spriteTechnicalScore": item_score})
             slot.update({"status": status, "path": item_path, "url": item_url, "technicalScore": item_score})
             continue
-        if mode in {"runtime_geometry", "no_asset"}:
-            entity_visual.update({"spriteStatus": "not_required", "spritePath": "", "spriteUrl": "", "spriteTechnicalScore": 0.0})
-            slot.update({"status": "not_required", "path": "", "url": "", "technicalScore": 0.0})
-            continue
-        if mode != "baked_sprite":
-            entity_visual.update({"spriteStatus": "invalid_or_missing_authored_asset_mode", "spritePath": "", "spriteUrl": "", "spriteTechnicalScore": 0.0})
-            slot.update({"status": "invalid_or_missing_authored_asset_mode", "path": "", "url": "", "technicalScore": 0.0})
-            continue
-        if VISUAL_ASSET_MODE != "full":
-            entity_visual["spriteStatus"] = "skipped_disabled_by_settings"
-            slot["status"] = "skipped_disabled_by_settings"
-            continue
+        # A skipped or refused producer must clear the old DTO and plan together.
+        path, url, score = "", "", 0.0
         expected_role = VISUAL_ROLE_BY_ENTITY_KIND.get(str(slot.get("entityKind") or ""))
         declared_role = str(slot.get("visualRole") or "")
-        if not expected_role or (declared_role and declared_role != expected_role):
-            entity_visual["spriteStatus"] = "invalid_runtime_visual_role"
-            slot.update(status="invalid_runtime_visual_role", path="", url="", technicalScore=0.0)
-            continue
-        # Exact registry projection, not a name/prose router. The namespace keeps
-        # runtime pose independent of the legacy +X projectile processing path.
-        backend_role = "runtime:" + expected_role
-        path, url, score, status = image_result(role)
-        final_prompt = str(data.get("debug", {}).get(f"{backend_role}FinalPrompt") or "")
-        if final_prompt:
-            slot["prompt"] = final_prompt
+        if mode in {"runtime_geometry", "no_asset"}:
+            status = "not_required"
+        elif mode != "baked_sprite":
+            status = "invalid_or_missing_authored_asset_mode"
+        elif VISUAL_ASSET_MODE != "full":
+            status = "skipped_disabled_by_settings"
+        elif not expected_role or (declared_role and declared_role != expected_role):
+            status = "invalid_runtime_visual_role"
+        else:
+            path, url, score, status = image_result(role)
+            final_prompt = str(data.get("debug", {}).get(f"runtime:{expected_role}FinalPrompt") or "")
+            if final_prompt:
+                slot["prompt"] = final_prompt
         usable = bool(path) and status in {"generated", "generated_warn_invalid"}
         entity_visual.update({
             "spriteStatus": status,

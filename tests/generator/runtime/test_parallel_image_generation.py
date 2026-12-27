@@ -1,6 +1,7 @@
 """Offline witnesses for independent body/entity image scheduling (no paid API)."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import copy
 import json
 import os
@@ -247,6 +248,109 @@ def test_combine_overlaps_visual_calls_with_vfx_director(pipeline_harness, offli
 
 
 from tests.generator.images.test_image_attempt_contracts import offline  # noqa: E402,F401
+
+
+def test_vfx_rejection_does_not_wait_for_an_unrelated_crafts_slots(offline, monkeypatch):
+    waiting = threading.Event()
+    gate = ImageRequestGate(2)
+    monkeypatch.setattr(generation, "IMAGE_GENERATION_GATE", gate)
+    data = _data([])
+    acquire = gate._semaphore.acquire
+
+    def observe_acquire(*args, **kwargs):
+        waiting.set()
+        return acquire(*args, **kwargs)
+
+    def reject_vfx():
+        with generation.overlap_visual_images(data):
+            assert waiting.wait(5)
+            raise ValueError("VFX rejected")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Release the other craft's slots before executor teardown even on failure.
+        with gate.slot(), gate.slot():
+            monkeypatch.setattr(gate._semaphore, "acquire", observe_acquire)
+            with pytest.raises(ValueError, match="VFX rejected"):
+                pool.submit(reject_vfx).result(timeout=5)
+        assert not offline[1]
+
+
+@pytest.mark.parametrize("blocked_at", ["admission", "endpoint", "invalid_response", "valid_response", "image_api_format", "image_api_download", "comfyui_queue"])
+def test_abandoned_visual_batch_does_not_dispatch_retry_or_publish(offline, monkeypatch, finish_during_join, blocked_at):
+    """VFX refusal races with the global slot or a real adapter's response."""
+    from urllib.error import HTTPError
+    from infini_local.pipelines.images import backends
+    from tests.generator.images.test_image_attempt_contracts import Response
+
+    root, _ = offline
+    data = _data([])
+    frozen = copy.deepcopy(data)
+    reached = threading.Event()
+    timed_out = threading.Event()
+    calls = []
+    respond = backends.urlopen_no_redirect
+
+    def wait_for_abandonment():
+        reached.set()
+        if not finish_during_join.wait(5):
+            timed_out.set()
+
+    class ObservedGate(ImageRequestGate):
+        @contextmanager
+        def slot(self):
+            with super().slot():
+                if blocked_at == "admission":
+                    wait_for_abandonment()
+                yield
+
+    def transport(request, **kwargs):
+        calls.append(request)
+        wait_for_abandonment()
+        if blocked_at == "image_api_format":
+            raise HTTPError(request.full_url, 400, "unsupported format", {}, Response(b"rejected"))
+        if blocked_at == "image_api_download":
+            result = Response(b'{"data":[{"url":"http://offline.invalid/image"}]}')
+            result.headers = {"Content-Type": "application/json"}
+            return result
+        if blocked_at == "endpoint":
+            raise HTTPError(request.full_url, 404, "absent", {}, Response(b"absent"))
+        if blocked_at == "invalid_response":
+            return Response(b"corrupt image")
+        return respond(request, **kwargs)
+
+    monkeypatch.setattr(backends, "urlopen_no_redirect", transport)
+    if blocked_at == "endpoint":
+        monkeypatch.setattr(backends, "SDCPP_SERVER_TXT2IMG_PATHS", ["/first", "/second"])
+    if blocked_at.startswith("image_api"):
+        monkeypatch.setattr(generation, "IMAGE_BACKEND", "image_api")
+        monkeypatch.setattr(backends, "IMAGE_API_BASE_URL", "https://offline.invalid")
+        monkeypatch.setattr(backends, "IMAGE_API_KEY", "offline-fixture-not-a-secret")
+    if blocked_at == "comfyui_queue":
+        def enqueue(*args, **kwargs):
+            calls.append("queue")
+            wait_for_abandonment()
+            return {"prompt_id": "job"}
+
+        def poll(*args, **kwargs):
+            calls.append("poll")
+            return {"job": {"status": {"status_str": "error"}}}
+
+        workflow = root / "workflow.json"
+        workflow.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(generation, "IMAGE_BACKEND", "comfyui")
+        monkeypatch.setattr(backends, "COMFYUI_WORKFLOW", str(workflow))
+        monkeypatch.setattr(backends, "http_json", enqueue)
+        monkeypatch.setattr(backends, "http_get_json", poll)
+    monkeypatch.setattr(generation, "IMAGE_GENERATION_GATE", ObservedGate(2))
+    monkeypatch.setattr(generation, "SPRITE_RETRIES", 1)
+    with pytest.raises(ValueError, match="VFX rejected"):
+        with generation.overlap_visual_images(data):
+            assert reached.wait(5)
+            raise ValueError("VFX rejected")
+    assert not timed_out.is_set()
+    assert len(calls) == (0 if blocked_at == "admission" else 1)
+    assert not list(root.rglob("final/*.png"))
+    assert data == frozen
 
 
 @pytest.mark.parametrize("reverse_entities", [False, True])

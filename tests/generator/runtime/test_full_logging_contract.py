@@ -161,7 +161,7 @@ def test_sdcpp_lifecycle_recording_obeys_logging_toggle_without_launching_backen
     monkeypatch.setattr(backend, "SDCPP_SERVER_LOG_FILE", "")
     monkeypatch.setattr(backend, "build_sdcpp_server_command", lambda: (["never-launch"], False))
     alive = iter([False, True])
-    monkeypatch.setattr(backend, "sdcpp_server_is_alive", lambda: next(alive))
+    monkeypatch.setattr(backend.sdcpp_backend, "server_is_alive", lambda *_a, **_kw: next(alive))
     monkeypatch.setattr(sdcpp_service, "install_cleanup_handlers", lambda *args: None)
     calls = []
     class Process:
@@ -619,8 +619,8 @@ def test_sdcpp_viewer_does_not_replace_or_break_owned_server(monkeypatch, tmp_pa
     monkeypatch.setattr(service, "os", SimpleNamespace(name="nt", environ={}))
     monkeypatch.setattr(service, "install_cleanup_handlers", lambda *_: None)
     monkeypatch.setattr(service, "_terminate_process_tree", lambda process, hard: process.terminate())
-    monkeypatch.setattr(service.time, "time", lambda: clock[0])
-    monkeypatch.setattr(service.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: clock[0], strftime=service.time.strftime))
+    monkeypatch.setattr(state.shutdown_requested, "wait", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     def spawn(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:

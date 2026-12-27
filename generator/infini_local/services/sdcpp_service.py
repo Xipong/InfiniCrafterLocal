@@ -11,6 +11,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from infini_local.core.images.errors import IMAGE_BATCH_CANCELLED, raise_if_image_cancelled
+from infini_local.services.sdcpp_routes import Txt2ImgHistory
+
+
+@contextmanager
+def _image_admission(lock):
+    """Abandoned work must not wait for another craft's GPU slot or model startup."""
+    if IMAGE_BATCH_CANCELLED.get() is None:
+        with lock:
+            yield
+        return
+    while not lock.acquire(timeout=0.1):
+        raise_if_image_cancelled()
+    try:
+        raise_if_image_cancelled()
+        yield
+    finally:
+        lock.release()
+
 
 class ImageRequestGate:
     """Bound all image-backend calls that share one GPU/server.
@@ -25,13 +44,8 @@ class ImageRequestGate:
         self.capacity = max(1, int(capacity))
         self._semaphore = threading.BoundedSemaphore(self.capacity)
 
-    @contextmanager
     def slot(self):
-        self._semaphore.acquire()
-        try:
-            yield
-        finally:
-            self._semaphore.release()
+        return _image_admission(self._semaphore)
 
 
 @dataclass
@@ -45,14 +59,17 @@ class SdcppServerState:
     process: subprocess.Popen | None = None
     log_viewer: subprocess.Popen | None = None
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    shutdown_requested: threading.Event = field(default_factory=threading.Event, repr=False)
     cleanup_registered: bool = False
     signal_handlers_registered: bool = False
     previous_signal_handlers: dict[int, Any] = field(default_factory=dict, repr=False)
     lifecycle: str = "unknown"
+    startup_deadline: float | None = None
     last_command: str = ""
     last_log_file: str = ""
     last_start_error: str = ""
     last_exit: dict[str, Any] = field(default_factory=dict)
+    txt2img: Txt2ImgHistory = field(default_factory=Txt2ImgHistory, repr=False)
     probe_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     last_probe_started: float = 0.0
     last_probe: dict[str, Any] = field(default_factory=lambda: {"outcome": "not_probed", "attempts": 0, "routes": []})
@@ -63,7 +80,7 @@ SDCPP_SERVER_STATE = SdcppServerState()
 
 LogEvent = Callable[[str, str, Any], None]
 TailTextFile = Callable[[str | Path, int], str]
-ServerIsAlive = Callable[[], bool]
+ServerIsAlive = Callable[[], bool | None]  # None means explicitly loading, not unreachable.
 BuildCommand = Callable[[], tuple[list[str] | str, bool]]
 StringifyCommand = Callable[[list[str] | str], str]
 
@@ -120,7 +137,12 @@ def _terminate_process_tree(proc: subprocess.Popen | Any, *, hard: bool) -> None
 
 
 def cleanup_server_process(state: SdcppServerState, log_event: LogEvent, reason: str = "cleanup") -> None:
+    # The starter holds the lifecycle lock until readiness. Stop it and queued
+    # starts before waiting for that lock, not after the entire model timeout.
+    if reason in {"http_shutdown", "atexit"}:
+        state.shutdown_requested.set()
     with state.lock:
+        state.startup_deadline = None
         viewer = state.log_viewer
         if viewer is not None:
             try:
@@ -138,6 +160,8 @@ def cleanup_server_process(state: SdcppServerState, log_event: LogEvent, reason:
                 log_event("warn", "sd.cpp log viewer cleanup failed", {"reason": reason, "error": repr(error)})
         proc = state.process
         if proc is None:
+            if state.shutdown_requested.is_set():
+                state.lifecycle = "stopped"
             return
         state.lifecycle = "stopping"
         try:
@@ -188,6 +212,8 @@ def install_cleanup_handlers(state: SdcppServerState, log_event: LogEvent) -> No
                 state.previous_signal_handlers[int(sig)] = previous
 
                 def _handler(signum, frame, previous=previous):
+                    if previous in (signal.SIG_DFL, signal.default_int_handler):
+                        state.shutdown_requested.set()
                     cleanup_server_process(state, log_event, f"signal:{signum}")
                     if callable(previous):
                         previous(signum, frame)
@@ -274,6 +300,86 @@ def debug_snapshot(
     }
 
 
+def _probe_existing(
+    state: SdcppServerState, server_is_alive: ServerIsAlive, server_autostart: bool, log_event: LogEvent
+) -> bool | None:
+    ready = server_is_alive()
+    if ready is True or state.process is None:
+        return ready
+    if state.process.poll() is not None:
+        cleanup_server_process(state, log_event, "exited")
+    elif state.startup_deadline is not None and time.monotonic() < state.startup_deadline:
+        # A cancelled image batch may have left our shared child warming up.
+        return None
+    elif ready is False and server_autostart and not state.shutdown_requested.wait(0.5):
+        # Give an unhealthy owned server a second probe before restarting.
+        return server_is_alive()
+    return ready
+
+
+def _publish_ready(state: SdcppServerState, log_event: LogEvent) -> bool:
+    # The tracked child can exit while a different server answers the probe.
+    if state.process is not None and state.process.poll() is not None:
+        cleanup_server_process(state, log_event, "exited")
+    state.startup_deadline = None
+    state.lifecycle = "ready" if state.process is not None else "external"
+    return True
+
+
+def _await_readiness(
+    state: SdcppServerState,
+    server_is_alive: ServerIsAlive,
+    server_url: str,
+    startup_timeout: int,
+    log_event: LogEvent,
+    tail_text_file: TailTextFile,
+    *,
+    launched: bool,
+) -> bool:
+    state.lifecycle = "starting"
+    timeout = max(5, startup_timeout)
+    deadline = state.startup_deadline or time.monotonic() + timeout
+    if launched:
+        # The startup budget belongs to the child, even if its first caller
+        # cancels and a later craft resumes waiting for the same process.
+        state.startup_deadline = deadline
+    delay = 0.0 if launched else 1.0
+    while (remaining := deadline - time.monotonic()) > 0:
+        raise_if_image_cancelled()
+        if state.shutdown_requested.wait(min(delay, remaining)):
+            return False
+        raise_if_image_cancelled()
+        if time.monotonic() >= deadline:
+            break
+        ready = server_is_alive()
+        if state.shutdown_requested.is_set():
+            return False
+        if ready is True and time.monotonic() < deadline:
+            log_event("info", "stable-diffusion.cpp server is ready", {"url": server_url, "logFile": state.last_log_file})
+            return _publish_ready(state, log_event)
+        if state.process is not None and (code := state.process.poll()) is not None:
+            state.last_start_error = f"sd.cpp exited during startup with code {code}"
+            tail = tail_text_file(state.last_log_file, 16000) if state.last_log_file else ""
+            state.last_exit = {"returncode": code, "logTail": tail}
+            log_event("warn", "stable-diffusion.cpp server exited during startup", {
+                "returncode": code, "logFile": state.last_log_file, "logTail": tail[-2000:],
+            })
+            cleanup_server_process(state, log_event, "startup_exited")
+            return False
+        delay = 1.0
+    state.last_start_error = f"startup timeout after {timeout}s"
+    timeout_tail = tail_text_file(state.last_log_file, 16000)[-2000:] if state.last_log_file else ""
+    log_event("warn", "stable-diffusion.cpp server startup timeout", {
+        "url": server_url, "timeout": timeout, "cmd": state.last_command,
+        "logFile": state.last_log_file, "logTail": timeout_tail,
+    })
+    if state.startup_deadline is not None:
+        cleanup_server_process(state, log_event, "startup_timeout")
+    else:
+        state.lifecycle = "failed"
+    return False
+
+
 def ensure_server(
     *,
     state: SdcppServerState,
@@ -293,37 +399,45 @@ def ensure_server(
     diagnostics_enabled: bool = True,
 ) -> bool:
     """Ensure persistent sd.cpp server is alive, optionally autostarting it."""
-    with state.lock:
+    with _image_admission(state.lock):
+        if state.shutdown_requested.is_set():
+            return False
         state.last_start_error = ""
-        if server_is_alive():
-            state.lifecycle = "ready" if state.process is not None else "external"
-            return True
+        ready = _probe_existing(state, server_is_alive, server_autostart, log_event)
+        raise_if_image_cancelled()
+        if state.shutdown_requested.is_set():
+            return False
+        if ready is True:
+            return _publish_ready(state, log_event)
+        if ready is None:
+            # Someone is already starting a model. Never launch a competing
+            # process or kill an existing one just because loading is slow.
+            return _await_readiness(state, server_is_alive, server_url, startup_timeout, log_event, tail_text_file, launched=False)
         if not server_autostart:
+            state.lifecycle = "unknown"
             return False
         install_cleanup_handlers(state, log_event)
-        # If old child died or became unhealthy, forget/cleanup it before restarting.
         if state.process is not None:
-            try:
-                if state.process.poll() is None:
-                    # Process exists but health failed; give it a brief moment before restarting.
-                    time.sleep(0.5)
-                    if server_is_alive():
-                        state.lifecycle = "ready"
-                        return True
-            except Exception:
-                pass
             cleanup_server_process(state, log_event, "restart_unhealthy")
             if state.process is not None:
-                return False  # No replacement before confirmed exit.
+                state.last_start_error = "previous sd.cpp server has not exited"
+                return False
+        if state.shutdown_requested.is_set():
+            return False
+        raise_if_image_cancelled()
         state.lifecycle = "starting"
-        cmd, shell = build_command()
-        state.last_command = stringify_cmd(cmd)
-        log_path = Path(server_log_file) if server_log_file else (cache_dir / "sdcpp_server.log")
-        state.last_log_file = str(log_path) if diagnostics_enabled else ""
-        log_event("info", "starting stable-diffusion.cpp persistent server", {"cmd": state.last_command, "shell": shell, "url": server_url, "showConsole": show_console, "logFile": state.last_log_file})
         log_handle = None
         spawned_process: subprocess.Popen | None = None
+        state.last_command = state.last_log_file = ""
         try:
+            cmd, shell = build_command()
+            state.last_command = stringify_cmd(cmd)
+            log_path = Path(server_log_file) if server_log_file else (cache_dir / "sdcpp_server.log")
+            state.last_log_file = str(log_path) if diagnostics_enabled else ""
+            log_event("info", "starting stable-diffusion.cpp persistent server", {
+                "cmd": state.last_command, "shell": shell, "url": server_url,
+                "showConsole": show_console, "logFile": state.last_log_file,
+            })
             creationflags = 0
             stdout_target = None
             stderr_target = None
@@ -373,42 +487,18 @@ def ensure_server(
                     )
                 except OSError as e:
                     log_event("warn", "could not open sd.cpp log viewer", {"error": repr(e), "logFile": state.last_log_file})
-        except Exception as e:
-            state.process = None
+        except Exception as error:
             if spawned_process is not None:
-                try:
-                    _terminate_process_tree(spawned_process, hard=True)
-                    spawned_process.wait(timeout=3)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                finally:
-                    _close_process_log_handle(spawned_process)
-            if log_handle is not None and not log_handle.closed:
+                cleanup_server_process(state, log_event, "startup_failed")
+            if log_handle is not None and log_handle is not getattr(state.process, "_infini_log_handle", None):
                 try:
                     log_handle.close()
                 except (OSError, ValueError):
                     pass
-            state.lifecycle = "failed"
-            state.last_start_error = repr(e)
-            log_event("warn", "failed to start stable-diffusion.cpp server", {"error": state.last_start_error, "cmd": state.last_command, "logFile": state.last_log_file})
+            state.lifecycle = "failed" if state.process is None else "unknown"
+            state.last_start_error = repr(error)
+            log_event("warn", "failed to start stable-diffusion.cpp server", {
+                "error": state.last_start_error, "cmd": state.last_command, "logFile": state.last_log_file,
+            })
             return False
-        deadline = time.time() + max(5, startup_timeout)
-        while time.time() < deadline:
-            if server_is_alive():
-                state.lifecycle = "ready"
-                log_event("info", "stable-diffusion.cpp server is ready", {"url": server_url, "logFile": state.last_log_file})
-                return True
-            if state.process is not None and state.process.poll() is not None:
-                state.last_exit = {
-                    "returncode": state.process.returncode,
-                    "logTail": tail_text_file(state.last_log_file, 16000),
-                }
-                log_event("warn", "stable-diffusion.cpp server exited during startup", {"returncode": state.process.returncode, "logFile": state.last_log_file, "logTail": state.last_exit.get("logTail", "")[-2000:]})
-                cleanup_server_process(state, log_event, "startup_exited")
-                return False
-            time.sleep(1.0)
-        state.last_start_error = f"startup timeout after {startup_timeout}s"
-        timeout_tail = tail_text_file(state.last_log_file, 16000)[-2000:]
-        log_event("warn", "stable-diffusion.cpp server startup timeout", {"url": server_url, "timeout": startup_timeout, "cmd": state.last_command, "logFile": state.last_log_file, "logTail": timeout_tail})
-        cleanup_server_process(state, log_event, "startup_timeout")
-        return False
+        return _await_readiness(state, server_is_alive, server_url, startup_timeout, log_event, tail_text_file, launched=True)

@@ -69,7 +69,9 @@ def test_server_full_detail_route_validates_receipts_and_escapes_html(monkeypatc
     row = _record(monkeypatch, tmp_path, exact)
     monkeypatch.setattr(snapshots.config, "CACHE_DIR", tmp_path)
     monkeypatch.setattr(snapshots, "llm_auth_snapshot", lambda: {})
-    monkeypatch.setattr(snapshots, "sdcpp_debug_snapshot", lambda **kwargs: {})
+    image = {"autostart": True, "processLifecycle": "starting",
+             "lastTxt2Img": {"preference": "recovered", "pathIndex": 3, "attempts": 2, "style": "openai"}}
+    monkeypatch.setattr(snapshots, "sdcpp_debug_snapshot", lambda **kwargs: image)
     class Handler:
         def json(self, value):
             self.value = value
@@ -93,6 +95,7 @@ def test_server_full_detail_route_validates_receipts_and_escapes_html(monkeypatc
     assert routes.handle_get(handler, "/trace?full=1")
     rendered = handler.wfile.getvalue().decode()
     assert html.escape(exact, quote=True) in rendered
+    assert "recovered" in rendered and "openai" in rendered and "starting" in rendered
     assert "<script>&" not in rendered
     (tmp_path / row["response"]["_traceText"]["path"]).unlink()
     assert routes.handle_get(handler, "/trace.json?full=1")

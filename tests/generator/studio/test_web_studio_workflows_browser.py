@@ -6,6 +6,7 @@ from __future__ import annotations
 from suite_paths import GENERATOR_ROOT
 
 import copy
+import json
 import os
 from pathlib import Path
 
@@ -459,6 +460,45 @@ def test_diagnostic_tabs_and_long_trace_remain_usable_without_page_overflow(brow
     assert dimensions['tabs'] <= dimensions['viewport'] + 1, 'Tab strip extends off-screen'
     assert dimensions['panelScroll'] <= dimensions['panelWidth'], 'Long trace text became horizontally clipped'
     assert server.commands.empty(), 'Reading trace tabs must not submit actions'
+
+
+def test_sdcpp_inspector_separates_last_generation_from_current_readiness(browser_studio):
+    page, server, snapshot = browser_studio
+    expect = pytest.importorskip('playwright.sync_api').expect
+    report = {'serverAliveProbed': False, 'serverAlive': None, 'lastProbe': {'loading': True},
+              'lastTxt2Img': {'outcome': 'delivered', 'preference': 'recovered', 'style': 'sdcpp',
+                              'pathIndex': 2, 'attempts': 5, 'url': 'https://private.invalid/?key=private'}}
+    snapshot['trace']['sdcpp'] = json.dumps(report)
+    server.publish(snapshot)
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.goto(server.url + '#diagnostics')
+    page.locator('#tab-sdcpp').click()
+    rows = page.locator('#trace-view dl')
+    expect(rows).to_contain_text('Изображение получено')
+    expect(rows).to_contain_text('Путь №2 · sd.cpp · POST × 5')
+    expect(rows).to_contain_text('Не проверен')
+    expect(rows).not_to_contain_text('private')
+    expect(rows).not_to_contain_text('Сервер загружается')
+    page.locator('#language-select').select_option('en')
+    expect(rows).to_contain_text('Image received')
+    expect(rows).to_contain_text('Path #2 · sd.cpp · POST × 5')
+    expect(rows).to_contain_text('New path or format')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    report.update(serverAliveProbed=True, serverAlive=False)
+    report['lastTxt2Img'].update(outcome='invalid_image', preference='missed', style='openai', pathIndex=1, attempts=1)
+    snapshot['trace']['sdcpp'] = json.dumps(report)
+    server.publish(snapshot)
+    expect(rows).to_contain_text('Server is loading')
+    expect(rows).to_contain_text('Invalid image')
+    expect(rows).to_contain_text('Path #1 · OpenAI · POST × 1')
+    expect(rows).not_to_contain_text('Image received')
+    report.update(serverAlive=True, lastProbe={}, lastTxt2Img={})
+    snapshot['trace']['sdcpp'] = json.dumps(report)
+    server.publish(snapshot)
+    expect(rows).to_contain_text('Response received')
+    expect(rows).not_to_contain_text('POST')
+    assert server.commands.empty()
 
 
 def test_mobile_keyboard_navigation_keeps_focused_fields_above_dirty_save_tray(browser_studio):
