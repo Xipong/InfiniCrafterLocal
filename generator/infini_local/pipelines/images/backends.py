@@ -194,6 +194,7 @@ def poll_comfyui_history(prompt_id: str, timeout: int | None = None) -> dict[str
     deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
     while (remaining := deadline - time.monotonic()) > 0:
+        raise_if_image_cancelled()
         try:
             hist = http_get_json(f"{COMFYUI_URL}/history/{prompt_id}", timeout=min(10, remaining))
         except Exception as e:
@@ -223,6 +224,7 @@ def poll_comfyui_history(prompt_id: str, timeout: int | None = None) -> dict[str
                         category="no_image", retryable=False)
         remaining = deadline - time.monotonic()
         if remaining > 0:
+            raise_if_image_cancelled()
             time.sleep(min(max(0.1, COMFYUI_POLL_INTERVAL), remaining))
     raise TimeoutError(f"ComfyUI prompt {prompt_id} did not finish within {timeout}s; last={last}")
 
@@ -363,12 +365,12 @@ def sdcpp_server_payload(prompt: str, negative: str, width: int, height: int, se
         positive_only=zimage_positive_only_enabled(),
     )
 
-def _sdcpp_http_error(code: int, operation: str) -> ImageBackendError:
-    return ImageBackendError(f"sd.cpp HTTP {code} at {operation}", category="provider_rejected",
+def _image_http_error(provider: str, code: int, operation: str) -> ImageBackendError:
+    return ImageBackendError(f"{provider} HTTP {code} at {operation}", category="provider_rejected",
                              retryable=code in {408, 429} or code >= 500)
 
 
-def _download_sdcpp_image(url: str, timeout: int, deadline: float) -> bytes:
+def _download_provider_image(provider: str, url: str, timeout: float, deadline: float | None) -> bytes:
     # The generation POST was accepted. A failed download is not evidence
     # against that route and must not trigger the entire negotiation again.
     raise_if_image_cancelled()
@@ -378,10 +380,11 @@ def _download_sdcpp_image(url: str, timeout: int, deadline: float) -> bytes:
         raise
     except urlerror.HTTPError as error:
         with error:
-            raise _sdcpp_http_error(error.code, "image download") from error
+            raise _image_http_error(provider, error.code, "image download") from error
     except Exception as error:
-        remaining_seconds(deadline)
-        raise ImageBackendError(f"sd.cpp {type(error).__name__} at image download", category="transport", retryable=True) from error
+        if deadline is not None:
+            remaining_seconds(deadline)
+        raise ImageBackendError(f"{provider} {type(error).__name__} at image download", category="transport", retryable=True) from error
 
 
 def _sdcpp_image_readable(path: Path, *, learning: bool) -> bool:
@@ -424,7 +427,7 @@ def _try_sdcpp_route(url: str, payload: dict[str, Any], out_path: Path, deadline
         raise_if_image_cancelled()
         if sdcpp_backend.extract_image_from_response(
             raw, ctype, out_path, timeout=SDCPP_SERVER_REQUEST_TIMEOUT,
-            fetch_url=lambda url, timeout: _download_sdcpp_image(url, timeout, deadline),
+            fetch_url=lambda url, timeout: _download_provider_image("sd.cpp", url, timeout, deadline),
         ):
             return None, False
         return ImageBackendError(f"No image from sd.cpp {label}", category="no_image", retryable=True), True
@@ -434,7 +437,7 @@ def _try_sdcpp_route(url: str, payload: dict[str, Any], out_path: Path, deadline
         with error:
             code = error.code
         raise_if_image_cancelled()
-        issue = _sdcpp_http_error(code, label)
+        issue = _image_http_error("sd.cpp", code, label)
         if code in {401, 403, 429}:
             raise issue from error
         return issue, code in {400, 404, 405, 410, 415, 422}
@@ -576,7 +579,7 @@ def extract_image_from_api_response(raw: bytes, ctype: str, out_path: Path, time
                 return True
             url = first.get("url") or first.get("image_url")
             if url:
-                write_image_bytes(out_path, http_binary_get(str(url), timeout=timeout, deadline=deadline))
+                write_image_bytes(out_path, _download_provider_image("image API", str(url), timeout, deadline))
                 return True
 
     # Some OpenAI-compatible gateways use {images:[...]} or {image:"..."}.
@@ -587,7 +590,7 @@ def extract_image_from_api_response(raw: bytes, ctype: str, out_path: Path, time
             val = val.get("b64_json") or val.get("url") or val.get("image")
         if isinstance(val, str):
             if val.startswith("http://") or val.startswith("https://"):
-                write_image_bytes(out_path, http_binary_get(val, timeout=timeout, deadline=deadline))
+                write_image_bytes(out_path, _download_provider_image("image API", val, timeout, deadline))
                 return True
             if val.startswith("data:") and "," in val:
                 val = val.split(",", 1)[1]
@@ -598,7 +601,7 @@ def extract_image_from_api_response(raw: bytes, ctype: str, out_path: Path, time
         val = obj.get(key) if isinstance(obj, dict) else None
         if isinstance(val, str) and len(val) > 64:
             if val.startswith("http://") or val.startswith("https://"):
-                write_image_bytes(out_path, http_binary_get(val, timeout=timeout, deadline=deadline))
+                write_image_bytes(out_path, _download_provider_image("image API", val, timeout, deadline))
                 return True
             if val.startswith("data:") and "," in val:
                 val = val.split(",", 1)[1]
@@ -648,7 +651,6 @@ def generate_image_api(prompt: str, negative: str, sprite_id: str, preferred_can
         raise ImageBackendConfigurationError("image API backend has no API key")
     deadline = time.monotonic() + IMAGE_API_TIMEOUT
     url = image_api_url()
-    last_failure = None
     size = IMAGE_API_SIZE or "512x512"
     full_prompt = str(prompt or "")
     if negative:
@@ -662,64 +664,40 @@ def generate_image_api(prompt: str, negative: str, sprite_id: str, preferred_can
         "response_format": "b64_json",
     }
     out_path = (output_dir if output_dir is not None else SPRITE_DIR) / f"{safe_file_part(sprite_id, 'sprite')}_raw_image_api.png"
+    started = time.monotonic()
     try:
-        req = urlrequest.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=image_api_headers(), method="POST")
-        t0 = time.time()
-        with urlopen_no_redirect(req, deadline=deadline) as resp:
-            raw = read_with_deadline(resp, deadline=deadline)
-            ctype = resp.headers.get("Content-Type", "")
-        if extract_image_from_api_response(raw, ctype, out_path, IMAGE_API_TIMEOUT, deadline=deadline) and out_path.exists():
-            log_event("info", "image API generated sprite", {"spriteId": sprite_id, "model": IMAGE_API_MODEL, "url": url, "ms": int((time.time()-t0)*1000), "path": str(out_path)})
-            return str(out_path)
-        log_event("warn", "image API response had no usable image", {"spriteId": sprite_id, "contentType": ctype, "bodyPrefix": raw[:300].decode("utf-8", "replace")})
-        last_failure = ImageBackendError("image API response had no usable image", category="no_image", retryable=True)
-    except (ImageOutputIOError, HttpDeadlineExceeded):
-        raise
-    except urlerror.HTTPError as e:
-        body = ""
-        try:
-            with e:
-                body = read_with_deadline(e, deadline=deadline).decode("utf-8", "replace")[:2000]
-        except HttpDeadlineExceeded:
-            raise
-        except Exception:
+        # Only a rejected generation POST can negotiate response_format. A
+        # download error after acceptance must never trigger another POST here.
+        while True:
+            raise_if_image_cancelled()
             remaining_seconds(deadline)
-        last_failure = ImageBackendError(f"image API HTTP {e.code}: {body}", category="provider_rejected", retryable=e.code in {408, 429} or e.code >= 500)
-        if e.code in {401, 403}:
-            raise last_failure from e
-        # Some gateways reject response_format. Retry once without it.
-        if e.code in {400, 404, 422}:
+            req = urlrequest.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                                     headers=image_api_headers(), method="POST")
             try:
-                retry = dict(payload)
-                retry.pop("response_format", None)
-                req = urlrequest.Request(url, data=json.dumps(retry, ensure_ascii=False).encode("utf-8"), headers=image_api_headers(), method="POST")
                 with urlopen_no_redirect(req, deadline=deadline) as resp:
                     raw = read_with_deadline(resp, deadline=deadline)
                     ctype = resp.headers.get("Content-Type", "")
-                if extract_image_from_api_response(raw, ctype, out_path, IMAGE_API_TIMEOUT, deadline=deadline) and out_path.exists():
-                    return str(out_path)
-                last_failure = ImageBackendError("image API response without response_format had no usable image", category="no_image", retryable=True)
-            except (ImageOutputIOError, HttpDeadlineExceeded):
-                raise
-            except urlerror.HTTPError as e2:
-                with e2:
-                    log_event("warn", "image API retry without response_format failed", {"spriteId": sprite_id, "error": repr(e2)})
-                last_failure = ImageBackendError(f"image API HTTP {e2.code}: {e2.reason}", category="provider_rejected", retryable=e2.code in {408, 429} or e2.code >= 500)
-                if e2.code in {401, 403}:
-                    raise last_failure from e2
-                remaining_seconds(deadline)
-            except Exception as e2:
-                remaining_seconds(deadline)
-                last_failure = ImageBackendError(repr(e2), category="transport", retryable=True)
-                log_event("warn", "image API retry without response_format failed", {"spriteId": sprite_id, "error": repr(e2)})
-        log_event("warn", "image API HTTP error", {"spriteId": sprite_id, "status": e.code, "body": body})
-    except Exception as e:
+                break
+            except urlerror.HTTPError as error:
+                with error:
+                    code = error.code
+                raise_if_image_cancelled()
+                if code not in {400, 404, 422} or "response_format" not in payload:
+                    raise _image_http_error("image API", code, "generation") from error
+                del payload["response_format"]
+                log_event("info", "image API retry without response_format", {"spriteId": sprite_id, "status": code})
+        raise_if_image_cancelled()
+        if not extract_image_from_api_response(raw, ctype, out_path, IMAGE_API_TIMEOUT, deadline=deadline) or not out_path.exists():
+            raise ImageBackendError("image API response had no usable image", category="no_image", retryable=True)
+    except (ImageBackendError, ImageOutputIOError, HttpDeadlineExceeded, CancelledError):
+        raise
+    except Exception as error:
         remaining_seconds(deadline)
-        last_failure = ImageBackendError(repr(e), category="transport", retryable=True)
-        log_event("warn", "image API generation failed", {"spriteId": sprite_id, "error": repr(e)})
-    if last_failure is not None:
-        raise last_failure
-    return ""
+        raise ImageBackendError(f"image API {type(error).__name__} at generation", category="transport", retryable=True) from error
+    log_event("info", "image API generated sprite", {"spriteId": sprite_id, "model": IMAGE_API_MODEL,
+              "ms": int((time.monotonic() - started) * 1000), "path": str(out_path)})
+    return str(out_path)
+
 
 def generate_sdcpp(prompt: str, negative: str, sprite_id: str, preferred_canvas: int = 32, *, output_dir: Path | None = None) -> str:
     """Generate image through persistent stable-diffusion.cpp server only.
@@ -790,12 +768,14 @@ def generate_comfyui(prompt: str, negative: str, sprite_id: str, *, output_dir: 
     seed = random.randint(1, 2**31 - 1)
     resolved_workflow = json_deep_replace(workflow, comfyui_mapping(prompt, negative, sprite_id, seed))
     payload = {"prompt": resolved_workflow, "client_id": COMFYUI_CLIENT_ID}
+    raise_if_image_cancelled()
     queued = http_json(f"{COMFYUI_URL}/prompt", payload, timeout=30)
     prompt_id = str(queued.get("prompt_id") or "").strip()
     if not prompt_id:
         raise RuntimeError(f"ComfyUI did not return prompt_id: {queued}")
     log_event("info", "ComfyUI prompt queued", {"promptId": prompt_id, "spriteId": sprite_id, "workflow": str(workflow_path), "seed": seed, "width": COMFYUI_WIDTH, "height": COMFYUI_HEIGHT, "steps": COMFYUI_STEPS, "cfg": COMFYUI_CFG, "lora": COMFYUI_LORA_NAME})
     history = poll_comfyui_history(prompt_id, COMFYUI_TIMEOUT)
+    raise_if_image_cancelled()
     meta = extract_comfyui_image(history, prompt_id)
     if meta is None:
         raise ImageBackendError("ComfyUI completed without downloadable images", category="no_image", retryable=True)

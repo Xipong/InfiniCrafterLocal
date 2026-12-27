@@ -275,7 +275,7 @@ def test_vfx_rejection_does_not_wait_for_an_unrelated_crafts_slots(offline, monk
         assert not offline[1]
 
 
-@pytest.mark.parametrize("blocked_at", ["admission", "endpoint", "invalid_response", "valid_response"])
+@pytest.mark.parametrize("blocked_at", ["admission", "endpoint", "invalid_response", "valid_response", "image_api_format", "image_api_download", "comfyui_queue"])
 def test_abandoned_visual_batch_does_not_dispatch_retry_or_publish(offline, monkeypatch, finish_during_join, blocked_at):
     """VFX refusal races with the global slot or a real adapter's response."""
     from urllib.error import HTTPError
@@ -306,6 +306,12 @@ def test_abandoned_visual_batch_does_not_dispatch_retry_or_publish(offline, monk
     def transport(request, **kwargs):
         calls.append(request)
         wait_for_abandonment()
+        if blocked_at == "image_api_format":
+            raise HTTPError(request.full_url, 400, "unsupported format", {}, Response(b"rejected"))
+        if blocked_at == "image_api_download":
+            result = Response(b'{"data":[{"url":"http://offline.invalid/image"}]}')
+            result.headers = {"Content-Type": "application/json"}
+            return result
         if blocked_at == "endpoint":
             raise HTTPError(request.full_url, 404, "absent", {}, Response(b"absent"))
         if blocked_at == "invalid_response":
@@ -315,6 +321,26 @@ def test_abandoned_visual_batch_does_not_dispatch_retry_or_publish(offline, monk
     monkeypatch.setattr(backends, "urlopen_no_redirect", transport)
     if blocked_at == "endpoint":
         monkeypatch.setattr(backends, "SDCPP_SERVER_TXT2IMG_PATHS", ["/first", "/second"])
+    if blocked_at.startswith("image_api"):
+        monkeypatch.setattr(generation, "IMAGE_BACKEND", "image_api")
+        monkeypatch.setattr(backends, "IMAGE_API_BASE_URL", "https://offline.invalid")
+        monkeypatch.setattr(backends, "IMAGE_API_KEY", "offline-fixture-not-a-secret")
+    if blocked_at == "comfyui_queue":
+        def enqueue(*args, **kwargs):
+            calls.append("queue")
+            wait_for_abandonment()
+            return {"prompt_id": "job"}
+
+        def poll(*args, **kwargs):
+            calls.append("poll")
+            return {"job": {"status": {"status_str": "error"}}}
+
+        workflow = root / "workflow.json"
+        workflow.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(generation, "IMAGE_BACKEND", "comfyui")
+        monkeypatch.setattr(backends, "COMFYUI_WORKFLOW", str(workflow))
+        monkeypatch.setattr(backends, "http_json", enqueue)
+        monkeypatch.setattr(backends, "http_get_json", poll)
     monkeypatch.setattr(generation, "IMAGE_GENERATION_GATE", ObservedGate(2))
     monkeypatch.setattr(generation, "SPRITE_RETRIES", 1)
     with pytest.raises(ValueError, match="VFX rejected"):

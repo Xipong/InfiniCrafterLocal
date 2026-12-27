@@ -700,7 +700,7 @@ def _posted_style(payload):
     return 'openai' if 'response_format' in payload else 'sdcpp' if 'sample_steps' in payload else 'a1111'
 
 
-def test_sdcpp_learns_reuses_and_replaces_the_working_route_on_real_http(sdcpp_routes, monkeypatch, tmp_path):
+def test_sdcpp_learns_reuses_and_replaces_the_working_route_on_real_http(sdcpp_routes, monkeypatch):
     from http.server import BaseHTTPRequestHandler
     from infini_local.services.sdcpp_service import SdcppServerState
     from infini_local.core import http_io
@@ -833,7 +833,7 @@ def test_sdcpp_transient_rejection_survives_later_missing_routes(sdcpp_routes, m
         assert requests == ['second'] and error.value.retryable == (status == 429)
 
 
-def test_sdcpp_late_completion_cannot_replace_newer_route(sdcpp_routes, monkeypatch, tmp_path):
+def test_sdcpp_late_completion_cannot_replace_newer_route(sdcpp_routes, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from urllib.error import HTTPError
@@ -897,7 +897,8 @@ def test_sdcpp_receipts_cannot_add_routes_or_break_generation(sdcpp_routes, monk
 
 
 @pytest.mark.parametrize('status', [403, 404, 503])
-def test_sdcpp_download_failure_is_not_a_txt2img_format_rejection(sdcpp_routes, monkeypatch, status):
+@pytest.mark.parametrize('adapter', [backend.generate_sdcpp, backend.generate_image_api])
+def test_download_failure_is_not_an_image_format_rejection(sdcpp_routes, monkeypatch, status, adapter):
     from urllib.error import HTTPError
     from infini_local.core.images.errors import ImageBackendError
     calls = []
@@ -910,7 +911,35 @@ def test_sdcpp_download_failure_is_not_a_txt2img_format_rejection(sdcpp_routes, 
         return reply
 
     monkeypatch.setattr(backend, 'urlopen_no_redirect', serve)
+    monkeypatch.setattr(backend, 'IMAGE_API_BASE_URL', 'https://offline.invalid')
+    monkeypatch.setattr(backend, 'IMAGE_API_KEY', 'offline-fixture-not-a-secret')
     with pytest.raises(ImageBackendError, match=str(status)) as error:
-        backend.generate_sdcpp('image', '', 'fixture')
+        adapter('image', '', 'fixture')
     assert calls == ['POST', 'GET']
     assert error.value.retryable == (status == 503)
+
+
+def test_image_api_can_still_negotiate_post_without_logging_private_content(offline, monkeypatch):
+    from urllib.error import HTTPError
+
+    requests, events = [], []
+    image = png((7, 42, 56))
+
+    def serve(req, *, deadline):
+        requests.append((json.loads(req.data), deadline))
+        if len(requests) == 1:
+            raise HTTPError(req.full_url, 422, 'format', {}, Response(b'private-message'))
+        return Response(image)
+
+    monkeypatch.setattr(backend, 'urlopen_no_redirect', serve)
+    monkeypatch.setattr(backend, 'log_event', lambda *args: events.append(args))
+    monkeypatch.setattr(backend, 'IMAGE_API_BASE_URL', 'https://offline.invalid')
+    monkeypatch.setattr(backend, 'IMAGE_API_PATH', '/generate?key=private-value')
+    monkeypatch.setattr(backend, 'IMAGE_API_KEY', 'offline-fixture-not-a-secret')
+    path = backend.generate_image_api('private-prompt', '', 'fixture')
+    assert Path(path).read_bytes() == image
+    (first, original), (second, retry) = requests
+    assert original == retry
+    assert first == {**second, 'response_format': 'b64_json'} and 'response_format' not in second
+    assert second['prompt'] == 'private-prompt'
+    assert events and 'private-' not in str(events)
