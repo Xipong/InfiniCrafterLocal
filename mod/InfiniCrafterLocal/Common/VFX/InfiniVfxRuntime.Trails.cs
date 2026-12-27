@@ -27,7 +27,7 @@ public static partial class InfiniVfxRuntime
         } else selected=SpritePresentation.Resolve(data,entityId,texture.Source);
         return string.IsNullOrEmpty(selected.Path)?null:InfiniDetachedVfxSystem.MaterialTexture(selected.Path,texture.Source=="library"?texture.AssetId:null);
     }
-    private static VfxTrailPose? CaptureTrailPose(Texture2D texture,Projectile projectile,RuntimeEntitySpec? entity,
+    internal static VfxTrailPose? CaptureTrailPose(Texture2D texture,Projectile projectile,RuntimeEntitySpec? entity,
         SpritePresentationSelection selected,VfxHistoryTrailSpec trail)
     {
         float scale=trail.Scale!.Value;

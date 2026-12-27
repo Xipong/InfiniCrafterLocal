@@ -117,6 +117,8 @@ internal static partial class EngineRuntimeChecks
                 Terraria.Main.dedServ = false;
                 MaterialClock(100); host.AI(); MaterialClock(101); host.AI();
                 Equal(false, host.ShouldUpdatePosition(), "last charging tick is attached");
+                Equal(true, host.HasFrontHandAttachment, "visual review sees the charging grip");
+                AssertVfxNear(new Vector2(17, 5), host.FrontHandAttachmentOffset, "visual review uses the active offset");
                 Vector2 hand = body.Center - new Vector2(17, 5) - Terraria.Main.screenPosition;
                 int held = count(); Color light = Color.White;
                 host.PreDraw(ref light);
@@ -125,6 +127,8 @@ internal static partial class EngineRuntimeChecks
                 Vector2 launch = body.Center;
                 MaterialClock(102); host.AI();
                 Equal(true, host.ShouldUpdatePosition(), "release restores free motion");
+                Equal(false, host.HasFrontHandAttachment, "visual review sees the released pivot");
+                AssertVfxNear(Vector2.Zero, host.FrontHandAttachmentOffset, "released body has no residual offset");
                 AssertVfxNear(Vector2.UnitX * 12f, body.velocity, "release retains authored velocity");
                 int released = count(); host.PreDraw(ref light);
                 AssertVfxNear(launch - Terraria.Main.screenPosition, VfxVertexCenter(vertices(released)), "release removes static grip offset");
@@ -161,12 +165,14 @@ internal static partial class EngineRuntimeChecks
                 body.velocity = Vector2.Zero; // Native collision clipped the blocked axis after AI.
                 Equal(false, host.OnTileCollide(approach), "tile return retains the source");
                 Equal(false, body.tileCollide, "return latch has already disabled tile collision");
+                Equal(false, host.HasFrontHandAttachment, "visual review keeps the impact pivot until the next AI");
                 int hit = count(); Color light = Color.White;
                 host.PreDraw(ref light);
                 AssertVfxNear(impact, VfxVertexCenter(vertices(hit)), "impact body has not yet moved to the hand");
                 AssertVfxNear(impact, VfxVertexCenter(vertices(hit + 1)), "impact trail retains the flight pivot");
                 MaterialClock(301); host.AI();
                 int returning = count(); host.PreDraw(ref light);
+                Equal(true, host.HasFrontHandAttachment, "visual review sees the first returning grip");
                 Vector2 hand = owner.RotatedRelativePoint(owner.GetFrontHandPosition(owner.compositeFrontArm.stretch,
                     owner.compositeFrontArm.rotation), addGfxOffY: false);
                 AssertVfxNear(hand + new Vector2(17, 5), body.Center, "first return update applies the actual attachment");

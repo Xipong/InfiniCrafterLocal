@@ -77,20 +77,31 @@ public sealed partial class GeneratedProjectile
         if (!_configured || _entity?.Aim is null) return false;
         axis = MotionAxis(Owner(), publish: false); return true;
     }
+    // Workbench observes the same attachment and offset used by the body and its stamps.
+    // A tile hit may latch a return after AI, before the first actual return update.
+    private RuntimeAttachmentSpec? PresentationHandAttachment =>
+        _entity?.Attachment is { Anchor: "front_hand" } attachment
+        && MotionWindowActive(attachment.Window, _age, _released, _returning && _returnAge <= _age, _releaseAge, _returnAge)
+            ? attachment : null;
+
+    internal bool HasFrontHandAttachment => PresentationHandAttachment is not null;
+    internal Vector2 FrontHandAttachmentOffset => PresentationHandAttachment is { } attachment
+        ? HandOffset(attachment) : Vector2.Zero;
+
+    private Vector2 HandOffset(RuntimeAttachmentSpec attachment)
+    {
+        Vector2 axis = MotionAxis(Owner(), publish: false);
+        return axis * attachment.AxisOffsetPx + axis.RotatedBy(MathHelper.PiOver2) * attachment.NormalOffsetPx;
+    }
+
     internal Vector2 MotionSpriteOrigin(SpritePresentationSelection selected,
         int width, int height, float scale, SpriteEffects effects, float drawRotation)
     {
-        // A tile hit can latch return after AI. Keep the impact frame's pivot
-        // until the first return update, even for windows with only a phase.
-        bool returning = _returning && _returnAge <= _age;
-        if (selected.TextureLocalPose || _entity?.Attachment is not { Anchor: "front_hand" } attachment
-            || !MotionWindowActive(attachment.Window, _age, _released, returning, _releaseAge, _returnAge))
+        if (selected.TextureLocalPose || PresentationHandAttachment is not { } attachment)
             return new Vector2(width * .5f, height * .5f);
         var grip = selected.Grip ?? throw new InvalidOperationException("front-hand body requires selected authored grip");
         grip.Validate();
-        Vector2 axis = MotionAxis(Owner(), publish: false);
-        Vector2 offset = axis * attachment.AxisOffsetPx + axis.RotatedBy(MathHelper.PiOver2) * attachment.NormalOffsetPx;
-        Vector2 local = offset.RotatedBy(-drawRotation);
+        Vector2 local = HandOffset(attachment).RotatedBy(-drawRotation);
         if ((effects & SpriteEffects.FlipHorizontally) != 0) local.X = -local.X;
         if ((effects & SpriteEffects.FlipVertically) != 0) local.Y = -local.Y;
         // Reuse the immutable sprite-anchor kernel even for a normal offset and
