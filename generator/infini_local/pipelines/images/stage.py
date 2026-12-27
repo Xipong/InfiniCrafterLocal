@@ -126,7 +126,8 @@ def maybe_generate_sprite(data: dict[str, Any]) -> dict[str, Any]:
     visual = data.setdefault("visual", {})
     canvas = int(visual.get("preferredCanvasSize") or 32)
     prompt = normalize_asset_prompt(data, "item", str(visual.get("imagePrompt") or ""), canvas)
-    visual["imagePrompt"] = prompt
+    # imagePrompt is also the art reference for the next craft. The actual
+    # backend request belongs in finalItemPrompt and the diagnostics only.
     topology, minimum, maximum = _authored_sprite_topology(data, "item")
     request = _ImageRequest(
         logical_asset_id=str(data.get("id") or "sprite"), audit_role="item", processing_role="item",
@@ -728,7 +729,6 @@ def maybe_generate_visual_assets(data: dict[str, Any], pending=None) -> dict[str
             final_prompt = str(data.get("debug", {}).get("equip_overlayFinalPrompt") or "")
             if final_prompt:
                 slot["prompt"] = final_prompt
-                visual["equipOverlayPrompt"] = final_prompt
             usable = bool(path) and status in {"generated", "generated_warn_invalid"}
             visual.update({
                 "equipOverlayStatus": status,
@@ -751,7 +751,8 @@ def maybe_generate_visual_assets(data: dict[str, Any], pending=None) -> dict[str
         entity_visual = entity.setdefault("visual", {})
         mode = str(slot.get("assetMode") or "").strip().lower()
         if entity.get("kind") == "item_body":
-            slot.update({"status": item_status, "path": item_path, "url": item_url, "technicalScore": item_score})
+            slot.update({"status": item_status, "path": item_path, "url": item_url, "technicalScore": item_score,
+                         "prompt": visual.get("finalItemPrompt", slot["prompt"])})
             entity_visual.update({"assetMode": "baked_sprite", "spriteStatus": item_status, "spritePath": item_path, "spriteUrl": item_url, "spriteTechnicalScore": item_score})
             continue
         if mode == "reuse_item_icon":

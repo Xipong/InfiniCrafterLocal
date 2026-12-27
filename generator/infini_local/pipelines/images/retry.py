@@ -68,7 +68,8 @@ def build_retry_prompt_from_validation(prompt: str, validation: dict[str, Any] |
     # or disappear when the final technical diagnostic is reserved by Z-Image.
     guidance = image_generation_prompt_suffix()
     prompt = str(prompt or "")
-    if prompt.endswith(guidance):
+    prepared = prompt.endswith(guidance)
+    if prepared:
         prompt = prompt[: -len(guidance)]
     if not prompt.strip():
         raise ValueError(f"{role}: explicit non-empty image prompt content required")
@@ -84,11 +85,14 @@ def build_retry_prompt_from_validation(prompt: str, validation: dict[str, Any] |
             ("Technical correction: " + notes) if notes else "",
         ]
         return compact_zimage_asset_prompt(retry_parts, role, limit=env_int("INFINI_ZIMAGE_RETRY_PROMPT_LIMIT", 2200)) + guidance
-    extra = (
-        f" STRICT RETRY {attempt}: draw the authored {role} physical arrangement, keep visible components within the sprite bounds, make it readable, "
-        f"{contract}, {bg}, "
-        "no checkerboard, no UI, no text, no scene, no ground, no shadow, no crop"
-    )
+    # The normal image request already contains the role, canvas, background
+    # and frame contract. Keep that brief intact. A validation result justifies
+    # one correction, not a second composition brief or a different subject.
+    if not prepared:
+        prompt += f". {contract}, {bg}"
     if notes:
-        extra += ", fix these technical issues: " + notes
-    return (str(prompt or "") + ", " + extra)[:2800] + guidance
+        prompt += ". Please fix these technical issues: " + notes
+    elif prepared:
+        # Undecodable bytes give no evidence about the subject or its pose.
+        prompt += ". Keep the subject " + bg
+    return prompt + guidance

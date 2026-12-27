@@ -415,6 +415,7 @@
           "type": "number"
         },
         "negativePrompt": {
+          "description": "Shared by the inventory icon, independent body sprites and wearable overlay. Exclude only what none of them needs.",
           "maxLength": 700,
           "type": "string"
         },
