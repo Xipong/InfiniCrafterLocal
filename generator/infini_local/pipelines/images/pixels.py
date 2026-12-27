@@ -375,23 +375,34 @@ def palette_cleanup(img: Any, role: str = "item") -> Any:
     if sprite_uses_soft_alpha(normalized_role):
         return img
     img = img.convert("RGBA")
-    alpha = img.getchannel("A")
     colors = max(24, min(40, int(MAX_COLORS)))
     try:
-        # Quantize only the visible bbox.  Quantizing the whole transparent canvas lets
-        # transparent black dominate the palette and wastes colors that should go to the
-        # actual item.
-        bb = alpha.getbbox()
-        if not bb:
+        # A diagonal or hollow sprite has transparent pixels even inside its
+        # bounding box. Keep their RGB out of the histogram, preserving the
+        # frequency of each visible color and the original alpha at every pixel.
+        pixels = None
+        if img.getchannel("A").getextrema()[0] == 255:
+            samples = img.convert("RGB")
+        else:
+            pixels = bytearray(img.tobytes())
+            visible = bytearray()
+            for offset in range(0, len(pixels), 4):
+                if pixels[offset + 3]:
+                    visible.extend(pixels[offset:offset + 3])
+            if not visible:
+                return img
+            samples = Image.frombytes("RGB", (len(visible) // 3, 1), bytes(visible))
+        if samples.getcolors(colors) is not None:
             return img
-        crop = img.crop(bb).convert("RGBA")
-        crop_alpha = crop.getchannel("A")
-        rgb = Image.new("RGB", crop.size, (0, 0, 0))
-        rgb.paste(crop, mask=crop_alpha)
-        pal_crop = rgb.quantize(colors=colors, method=Image.Quantize.MEDIANCUT).convert("RGBA")
-        pal_crop.putalpha(crop_alpha)
-        out = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        out.alpha_composite(pal_crop, (bb[0], bb[1]))
-        return out
+        reduced = samples.quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
+        if pixels is None:
+            return reduced.convert("RGBA")
+        rgb = reduced.convert("RGB").tobytes()
+        cursor = 0
+        for offset in range(0, len(pixels), 4):
+            if pixels[offset + 3]:
+                pixels[offset:offset + 3] = rgb[cursor:cursor + 3]
+                cursor += 3
+        return Image.frombytes("RGBA", img.size, bytes(pixels))
     except Exception:
         return img

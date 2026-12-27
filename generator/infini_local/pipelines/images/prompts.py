@@ -87,6 +87,14 @@ def image_generation_prompt_suffix() -> str:
     return ". Terraria (tModLoader) game asset." + (f" {direction}" if direction else "")
 
 
+def _item_palette_reference(visual: Mapping[str, Any]) -> dict[str, Any]:
+    """Only share the accepted material/color descriptions, never a sibling subject or PNG."""
+    palette = visual.get("palette")
+    if not isinstance(palette, list) or not palette or not all(isinstance(entry, str) for entry in palette):
+        return {}
+    return {"itemPaletteReference": palette}
+
+
 def _image_equipment_frame_prompt_clause(data: Mapping[str, Any], canvas: int) -> str:
     """Forward the accepted overlay design and existing single-PNG draw budget."""
     raw_kit = data.get("visualKit")
@@ -120,14 +128,14 @@ def _image_equipment_frame_prompt_clause(data: Mapping[str, Any], canvas: int) -
     }
     raw_visual = data.get("visual")
     visual = raw_visual if isinstance(raw_visual, Mapping) else {}
+    facts.update(_item_palette_reference(visual))
     if requirement["slot"] == "accessory" and "accessoryMount" in visual:
         facts["accessoryMount"] = visual["accessoryMount"]
-    mount_placement = "; its authored accessoryMount selects body-local placement" if "accessoryMount" in facts else ""
+    mount_placement = " at accessoryMount" if "accessoryMount" in facts else ""
     return (
         ". Read-only equipment overlay facts: " + json.dumps(facts, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         + f". One static centered PNG badge attached to the player's {body_part}{mount_placement}. "
-        "The renderer fits the whole final PNG within wholeTextureFitMaxPx world pixels on its longest side; "
-        "padding makes the visible silhouette smaller, so keep the authored silhouette, parts, arrangement and identity readable at that size."
+        "Keep its own colors and details readable at wholeTextureFitMaxPx, including padding."
     )
 
 
@@ -171,7 +179,7 @@ def image_final_frame_prompt_clause(data: Mapping[str, Any], role: str, canvas: 
         raise ValueError("Selected main PNG requires explicit renderSizePx and forwardAngleDegrees")
     if not any(field in owner for field in ("renderSizePx", "forwardAngleDegrees")):
         return ""  # Standalone image diagnostics have no runtime display project.
-    facts: dict[str, Any] = {"canvasSizePx": final_sprite_canvas(canvas)}
+    facts: dict[str, Any] = {"canvasSizePx": final_sprite_canvas(canvas), **_item_palette_reference(root)}
     if entity is not None:
         facts["entityId"] = entity["id"]
     for field in ("renderSizePx", "forwardAngleDegrees", "silhouette", "visualIdentity", "grip"):
@@ -250,24 +258,28 @@ def image_final_frame_prompt_clause(data: Mapping[str, Any], role: str, canvas: 
         facts["movementReadOnly"] = copy.deepcopy(entity["movement"])
     if multipliers:
         facts["multipliers"] = multipliers
-    grip_instruction = (
-        " Place the artwork handle point at the normalized final-canvas grip in the read-only facts. "
-        "The visible handle region must contain that grip, not the guard, blade or empty space. "
-        "Coordinates run from upper-left=(0,0) to lower-right=(1,1), before facing flips. "
-        "Return a square image with the contact region at those same normalized coordinates; the full frame is resized without cropping or recentering to preserve that contact."
-        if "grip" in facts else ""
-    )
+    return _describe_final_frame(facts, root_project=root_project)
+
+
+def _describe_final_frame(facts: Mapping[str, Any], *, root_project: bool) -> str:
+    # Send facts for the selected project once. A distinct shot never inherits
+    # the inventory pose, handle, silhouette or a mandatory tint.
+    instructions = [
+        "Keep the authored parts, arrangement and colors readable at renderSizePx (whole frame before scaling).",
+        "Draw the PNG forward axis at forwardAngleDegrees clockwise from +X before flips.",
+    ]
+    if root_project:
+        instructions.append("Native item frames use their native pose without axis or grip correction.")
+    if facts.get("sharedEntityMultipliers"):
+        instructions.append("The listed bodies reuse these exact pixels.")
+    if "grip" in facts:
+        instructions.append(
+            "Place the artwork handle point at the normalized final-canvas grip, on the handle itself. "
+            "Use a square frame, upper-left=(0,0), lower-right=(1,1) before flips. The frame is resized without cropping or recentering."
+        )
     return (
         ". Read-only final-frame facts: " + json.dumps(facts, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        + ". renderSizePx is the base in-game size of the whole frame, not the hitbox or the visible object's length; "
-        "other scales can change its displayed size. Keep major pixel clusters readable at the selected in-game size. "
-        + ("This same item sprite is also used for the listed in-use bodies; keep its design readable in both uses. "
-           if facts.get("sharedEntityMultipliers") else "")
-        + "forwardAngleDegrees describes the final PNG local forward axis: 0=+X, positive clockwise in y-down coordinates, before facing/gravity flips. "
-        "Draw that declared local PNG axis literally. Native item bodies keep the native frame pose without PNG-axis correction or grip-to-hand binding; independent bodies retain their accepted rotation and attachment rules. "
-        "Retain the literal authored silhouette, component count, spatial arrangement and distinctive elements from the art description and read-only facts. "
-        "Do not omit or merge authored parts to simplify the sprite."
-        + grip_instruction
+        + ". " + " ".join(instructions)
     )
 
 

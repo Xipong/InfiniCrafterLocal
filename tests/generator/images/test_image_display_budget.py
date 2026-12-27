@@ -117,6 +117,20 @@ def test_empty_prompt_compaction_cannot_invent_a_generic_sprite(parts):
         compact_zimage_asset_prompt(parts, "item")
 
 
+def test_short_retry_budget_omits_incomplete_instructions():
+    from infini_local.services.visual_asset_pipeline import compact_zimage_asset_prompt
+
+    subject = "Blue and ivory shaft. An amber gem at the tail"
+    extra = "Keep the original design and material"
+    guard = "Correct the background only"
+    full = f"{subject}. {extra}. {guard}."
+    brief = f"{subject}. {guard}."
+    for budget in range(len(brief), len(full) + 1):
+        assert compact_zimage_asset_prompt([subject, extra, guard], "item", budget) == (
+            full if budget == len(full) else brief
+        )
+
+
 def test_absent_presentation_stays_absent_and_special_assets_do_not_borrow_root_budget():
     from infini_local.pipelines.images.prompts import normalize_asset_prompt
 
@@ -161,6 +175,7 @@ def test_real_retry_compactor_retains_selected_frame_with_long_art_and_png_diagn
     assert len(calls) == 4
     for first, retry, role in ((calls[0], calls[1], "item"), (calls[2], calls[3], "runtime:child_projectile")):
         assert _framing(retry["prompt"]) == _framing(first["prompt"])
+        assert _framing(first["prompt"])["itemPaletteReference"] == frozen["visualKit"]["item"]["palette"]
         owner = (frozen["visualKit"]["item"] if role == "item" else
                  next(row for row in frozen["visualKit"]["entities"] if row["entityId"] == "nail"))
         for field in ("silhouette", "visualIdentity"):
@@ -200,6 +215,8 @@ def test_prompt_only_mode_preserves_the_same_exact_backend_framing(monkeypatch, 
     assert calls == []
     assert _framing(result["visual"]["finalItemPrompt"])["renderSizePx"] == 32
     assert _framing(result["debug"]["runtime:child_projectileFinalPrompt"])["renderSizePx"] == 22
+    for text in (result["visual"]["finalItemPrompt"], result["debug"]["runtime:child_projectileFinalPrompt"]):
+        assert _framing(text)["itemPaletteReference"] == data["visualKit"]["item"]["palette"]
     assert result["visual"]["spriteStatus"] == "prompt_only"
 
 
@@ -334,3 +351,52 @@ def test_zimage_retry_retains_late_art_detail_with_long_diagnostics(monkeypatch,
     prompt = post_retry.build_retry_prompt_from_validation(source, {}, role, 1, 32)
     assert "A unique amber gem at the tail" in prompt
     assert "EXACT_DIAG_END_17" in prompt
+
+
+def test_palette_alone_carries_between_related_images_without_copying_an_inventory_subject(monkeypatch, tmp_path):
+    data = _accepted_visual_data()
+    calls = _capture_backend(monkeypatch, tmp_path)
+    before = copy.deepcopy(data)
+    for palette in (["teal, enamel", "gold", "gold"], ["охра", 'ivory "stars"', "#03fce0"]):
+        kit = copy.deepcopy(data["visualKit"])
+        kit["item"]["palette"] = palette
+        projected = visual_stage._apply_kit(data, kit)
+        generation.maybe_generate_visual_assets(projected)
+        assert projected["visualKit"] == kit
+        assert len(calls) == 2  # Held body reuses the inventory PNG.
+        for call in calls:
+            facts = _framing(call["prompt"])
+            assert facts["itemPaletteReference"] == palette
+            assert call["prompt"].count('"itemPaletteReference"') == 1
+            if facts.get("entityId") == "nail":
+                assert kit["item"]["silhouette"] not in call["prompt"]
+                assert kit["item"]["visualIdentity"] not in call["prompt"]
+                assert facts["visualIdentity"] == "wood, steel, feathers"
+                assert "grip" not in facts
+        calls.clear()
+    assert data == before
+
+
+@pytest.mark.parametrize("role", ["vfx_strip", "vfx_cutout"])
+def test_tintable_effect_keeps_its_own_authored_colors_and_layout(role):
+    from infini_local.pipelines.images.prompts import normalize_asset_prompt
+
+    data = _accepted_visual_data()
+    literal = "White mask with a 2x3 grid of cyan dots"
+    prompt = normalize_asset_prompt(data, role, literal, 32)
+    assert prompt.startswith(literal) and "itemPaletteReference" not in prompt
+    assert data["visualKit"]["item"]["visualIdentity"] not in prompt
+
+
+@pytest.mark.parametrize("role", ["item", "runtime:child_projectile", "equip_overlay", "vfx_cutout", "vfx_strip"])
+def test_zimage_retry_keeps_literal_art_and_layout_including_grid_and_color_names(monkeypatch, role):
+    from infini_local.pipelines.images.prompts import normalize_asset_prompt
+
+    monkeypatch.setattr(post_retry, "image_backend_is_zimage", lambda: True)
+    source = "2x3 grid of cyan rivets. One 3×4 array of copper stars. A signature red stripe, no magic glow."
+    initial = normalize_asset_prompt({}, role, source, 32)
+    validation = {"reasons": ["too_few_opaque_pixels"]}
+    corrected = post_retry.build_retry_prompt_from_validation(initial, validation, role, 1, 32)
+    assert corrected.startswith(source)
+    assert post_retry.validation_retry_notes(validation, role) in corrected
+    assert corrected.endswith(image_generation_prompt_suffix())

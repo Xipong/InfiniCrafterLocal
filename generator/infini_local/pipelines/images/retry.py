@@ -63,22 +63,23 @@ def validation_retry_notes(validation: dict[str, Any] | None, role: str = "item"
 
 
 def build_retry_prompt_from_validation(prompt: str, validation: dict[str, Any] | None, role: str, attempt: int, canvas: int) -> str:
-    # Compact the same historical subject/technical core in both styles, then
+    # Preserve the selected subject in both styles, then
     # append the explicit brief. It must not consume the core's existing budget
     # or disappear when the final technical diagnostic is reserved by Z-Image.
     guidance = image_generation_prompt_suffix()
     prompt = str(prompt or "")
     if prompt.endswith(guidance):
         prompt = prompt[: -len(guidance)]
+    if not prompt.strip():
+        raise ValueError(f"{role}: explicit non-empty image prompt content required")
     bg = sprite_background_positive_clause()
     contract = role_contract_prompt_clause(role, canvas)
     notes = validation_retry_notes(validation, role)
     if image_backend_is_zimage():
         retry_parts = [
-            str(prompt or ""),
-            f"Revision {attempt}: preserve the same exact {role} subject, quantity, action, state, materials, and colors.",
-            f"Composition correction: keep the authored {role} components within the sprite bounds and make their physical arrangement clearer.",
-            str(contract),
+            prompt,
+            f"Revision {attempt}: keep the subject, layout, materials and colors.",
+            contract,
             f"Background correction: {bg}.",
             ("Technical correction: " + notes) if notes else "",
         ]

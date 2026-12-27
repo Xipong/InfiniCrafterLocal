@@ -86,6 +86,7 @@ def test_actual_adapter_receives_overlay_design_and_exact_slot_fit(offline, monk
     expected = {
         "equipmentSlot": slot, "canvasSizePx": 48, "wholeTextureFitMaxPx": fit,
         "silhouette": authored["silhouette"], "visualIdentity": authored["visualIdentity"],
+        "itemPaletteReference": frozen["visualKit"]["item"]["palette"],
     }
     if slot == "accessory":
         expected["accessoryMount"] = "shoulder"
