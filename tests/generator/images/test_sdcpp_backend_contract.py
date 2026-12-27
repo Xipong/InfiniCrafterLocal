@@ -162,7 +162,7 @@ def test_readiness_observations_keep_acceptance_and_redact_transport(monkeypatch
             (200, b'{"status":"ok","secret":"private-body"}', "/health", False, "unrecognized_body", "json_object"),
             (200, b'{"status":"loading"}', "/health", False, "not_ready", "json_status_not_ready"),
             (200, b"sd.cpp", "/health", True, "ready", "text"),
-            (200, b'{"status":"loading","product":"sd.cpp"}', "/health", True, "ready", "json_status_not_ready"),
+            (200, b'{"status":"loading","product":"sd.cpp"}', "/health", False, "not_ready", "json_status_not_ready"),
             (200, b"[" * 2000 + b"sd.cpp", "/health", True, "ready", "text"),
             (200, b"{}", "/sdapi/v1/sd-models", False, "unrecognized_body", "json_object"),
             (200, b"[]", "/sdapi/v1/sd-models", True, "ready", "json_array"),
@@ -217,6 +217,7 @@ def test_readiness_observations_keep_acceptance_and_redact_transport(monkeypatch
         encoded = json.dumps(wire["lastProbe"])
         assert all(secret not in encoded for secret in ("name", "password", "query-token", "private", "fragment-secret", "header-secret"))
         assert wire["lastProbe"]["routes"][0]["url"] == "http://localhost:1234/[redacted]"
+        assert wire["serverUrl"] == "http://localhost:1234/[redacted]"
     finally:
         http.shutdown()
         http.server_close()
@@ -278,3 +279,46 @@ def test_retired_template_modes_are_not_shell_execution_aliases():
     for mode in ("raw_template", "custom_template", "typo"):
         with pytest.raises(ValueError, match="must be safe_args or template"):
             sdcpp_backend.build_server_command(_cfg(command_mode=mode))
+
+
+def test_model_list_probe_can_continue_but_explicit_loading_stops_probing(monkeypatch):
+    import io
+    from urllib.error import HTTPError
+
+    error = HTTPError("http://localhost/missing", 404, "missing", {}, io.BytesIO())
+    calls = []
+    def probe(req, *, timeout):
+        calls.append(req.full_url)
+        if req.full_url.endswith("/missing"):
+            raise error
+        if req.full_url.endswith("/sd-models"):
+            return io.BytesIO(b'{"other":"response"}')
+        if req.full_url.endswith("/health"):
+            return io.BytesIO(b'{"status":"initializing","product":"sd.cpp"}')
+        return io.BytesIO(b'sd.cpp')
+
+    monkeypatch.setattr(sdcpp_backend.urlrequest, "urlopen", probe)
+    assert sdcpp_backend.server_is_alive("http://localhost", ["/missing", "/sdapi/v1/sd-models", "/"])
+    assert error.closed and len(calls) == 3
+    observation = {}
+    assert not sdcpp_backend.server_is_alive("http://localhost", ["/health", "/"], observation=observation)
+    assert observation["loading"] and observation["attempts"] == 1
+
+
+def test_sdcpp_configuration_distinguishes_external_and_local_requirements(monkeypatch):
+    from infini_local.pipelines.images import backends as backend
+
+    monkeypatch.setattr(backend, "SDCPP_SERVER_URL", "http://localhost:1234")
+    monkeypatch.setattr(backend, "SDCPP_SERVER_COMMAND_TEMPLATE", sdcpp_backend.DEFAULT_COMMAND_TEMPLATE)
+    monkeypatch.setattr(backend, "SDCPP_SERVER_AUTOSTART", True)
+    monkeypatch.setattr(backend, "SDCPP_SERVER_EXE", "")
+    monkeypatch.setattr(backend, "SDCPP_MODEL", "")
+    assert not backend.sdcpp_server_is_configured()
+    monkeypatch.setattr(backend, "SDCPP_MODEL", "weights.gguf")
+    monkeypatch.setattr(backend, "SDCPP_SERVER_EXE", "sd-server")
+    assert backend.sdcpp_server_is_configured()
+    monkeypatch.setattr(backend, "SDCPP_SERVER_AUTOSTART", False)
+    monkeypatch.setattr(backend, "SDCPP_SERVER_EXE", "")
+    assert backend.sdcpp_server_is_configured()
+    monkeypatch.setattr(backend, "SDCPP_SERVER_URL", "")
+    assert not backend.sdcpp_server_is_configured()

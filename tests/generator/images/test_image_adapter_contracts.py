@@ -683,3 +683,234 @@ def test_real_adapter_retry_keeps_raw_evidence_unique_and_configured_seeds(offli
     )
     report = visual_delivery_gate.visual_delivery_report(data, check_backend_config=False)
     assert report["ok"], report["problems"]
+
+@pytest.fixture
+def sdcpp_routes(offline, monkeypatch, tmp_path):
+    from infini_local.services.sdcpp_service import SdcppServerState
+
+    monkeypatch.setattr(backend, 'CACHE_DIR', tmp_path / 'routes')
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_STATE', SdcppServerState())
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_TXT2IMG_PATHS', ['first', '/second', '/last'])
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_PAYLOAD_STYLE', 'auto')
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_URL', 'http://offline.invalid')
+    return png((10, 70, 120))
+
+
+def _posted_style(payload):
+    return 'openai' if 'response_format' in payload else 'sdcpp' if 'sample_steps' in payload else 'a1111'
+
+
+def test_sdcpp_learns_reuses_and_replaces_the_working_route_on_real_http(sdcpp_routes, monkeypatch, tmp_path):
+    from http.server import BaseHTTPRequestHandler
+    from infini_local.services.sdcpp_service import SdcppServerState
+    from infini_local.core import http_io
+    from provider_test_support import write_json_response
+
+    posts = []
+    working = ('/last', 'openai')
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            pair = self.path, _posted_style(payload)
+            posts.append((pair, payload))
+            if pair != working:
+                write_json_response(self, {'error': 'unsupported format'}, status=422)
+                return
+            write_json_response(self, {'data': [{'b64_json': base64.b64encode(sdcpp_routes).decode()}]})
+
+    def generate(prompt):
+        posts.clear()
+        path = backend.generate_sdcpp(prompt, 'negative', 'sprite')
+        assert Path(path).read_bytes() == sdcpp_routes
+        assert all(wire['prompt'].startswith(prompt) for _, wire in posts)
+        return [pair for pair, _ in posts]
+
+    monkeypatch.setattr(backend, 'urlopen_no_redirect', http_io.urlopen_no_redirect)
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1')
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    with loopback_server(Handler) as server:
+        monkeypatch.setattr(backend, 'SDCPP_SERVER_URL', f'http://127.0.0.1:{server.server_port}')
+        cold = [(path, style) for path in ('/first', '/second', '/last') for style in ('a1111', 'sdcpp', 'openai')]
+        assert generate('fresh') == cold
+        assert generate('warm') == [working]
+        monkeypatch.setattr(backend, 'SDCPP_SERVER_STATE', SdcppServerState())
+        assert generate('restart') == [working]
+        previous, working = working, ('/second', 'sdcpp')
+        assert generate('changed') == [previous, *cold[:5]]
+        assert backend.sdcpp_debug_snapshot(False, probe_server=False)['lastTxt2Img'] == {
+            'outcome': 'delivered', 'attempts': 6, 'pathIndex': 2, 'style': 'sdcpp', 'preference': 'recovered'}
+        assert generate('again') == [working]
+        assert backend.sdcpp_debug_snapshot(False, probe_server=False)['lastTxt2Img']['preference'] == 'reused'
+        monkeypatch.setattr(backend, 'SDCPP_SERVER_PAYLOAD_STYLE', 'openai')
+        working = ('/last', 'openai')
+        assert generate('explicit') == cold[2::3]
+        assert generate('explicit again') == [working]
+
+
+def test_sdcpp_preferences_are_scoped_deduplicated_and_never_contain_request_text(sdcpp_routes, monkeypatch):
+    from urllib.error import HTTPError
+
+    requests = []
+    def serve(req, *, deadline):
+        requests.append((req.full_url, deadline, json.loads(req.data)['seed']))
+        if '/first' in req.full_url:
+            raise HTTPError(req.full_url, 404, 'missing', {}, Response(b'private-response'))
+        return Response(sdcpp_routes)
+
+    monkeypatch.setattr(backend, 'urlopen_no_redirect', serve)
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_TXT2IMG_PATHS', ['first', '/first', '/second?key=private-value'])
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_PAYLOAD_STYLE', 'sdcpp')
+    def generate():
+        requests.clear()
+        assert backend.generate_sdcpp('private-prompt', '', 'fixture')
+        assert len({deadline for _, deadline, _ in requests}) == 1
+        assert all(seed == 731 for _, _, seed in requests)
+        return [url.split('/')[-1].split('?')[0] for url, _, _ in requests]
+
+    assert generate() == ['first', 'second']
+    assert generate() == ['second']
+    for name, value in (('SDCPP_SERVER_URL', 'http://elsewhere.invalid'),
+                        ('SDCPP_MODEL', 'other-model.gguf'),
+                        ('SDCPP_SERVER_TXT2IMG_PATHS', ['first', '/third', '/second'])):
+        monkeypatch.setattr(backend, name, value)
+        assert generate()[0] == 'first'
+    files = [p for p in backend.CACHE_DIR.rglob('*') if p.is_file()]
+    assert files
+    saved = ''.join(str(p.name) + p.read_text() for p in files)
+    assert all(text not in saved for text in ('private-', 'invalid', 'gguf', '/second'))
+
+
+def test_sdcpp_corrupt_image_and_missing_image_do_not_become_preferred(sdcpp_routes, monkeypatch):
+    requests = []
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_PAYLOAD_STYLE', 'a1111')
+    # Missing image negotiates another shape. A corrupt raw delivery belongs
+    # to the stage's bounded technical retry and remains private.
+    def serve(req, **kwargs):
+        requests.append(req.full_url.split('/')[-1])
+        if len(requests) == 1:
+            reply = Response(b'{}')
+            reply.headers = {'Content-Type': 'application/json'}
+            return reply
+        return Response(b'bad bytes') if len(requests) == 2 else Response(sdcpp_routes)
+
+    monkeypatch.setattr(backend, 'urlopen_no_redirect', serve)
+    assert Path(backend.generate_sdcpp('a', '', 'broken')).read_bytes() == b'bad bytes'
+    assert requests == ['first', 'second']
+    assert backend.sdcpp_debug_snapshot(False, probe_server=False)['lastTxt2Img']['outcome'] == 'invalid_image'
+    assert Path(backend.generate_sdcpp('b', '', 'good')).read_bytes() == sdcpp_routes
+    assert requests == ['first', 'second', 'first']
+
+
+def test_sdcpp_transient_rejection_survives_later_missing_routes(sdcpp_routes, monkeypatch):
+    from urllib.error import HTTPError
+    from infini_local.core.images.errors import ImageBackendError
+    requests = []
+    status = 200
+    def serve(req, **kwargs):
+        name = req.full_url.split('/')[-1]
+        requests.append(name)
+        code = status if name == 'second' else 404
+        if code != 200:
+            raise HTTPError(req.full_url, code, 'rejected', {}, Response(b'error'))
+        return Response(sdcpp_routes)
+    monkeypatch.setattr(backend, 'urlopen_no_redirect', serve)
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_PAYLOAD_STYLE', 'sdcpp')
+    assert backend.generate_sdcpp('cold', '', 'fixture')
+    requests.clear()
+    status = 503
+    with pytest.raises(ImageBackendError, match='503') as error:
+        backend.generate_sdcpp('retry', '', 'fixture')
+    assert error.value.retryable
+    assert requests == ['second', 'first', 'last']
+    for status in (401, 403, 429):
+        requests.clear()
+        with pytest.raises(ImageBackendError, match=str(status)) as error:
+            backend.generate_sdcpp('stop', '', 'fixture')
+        assert requests == ['second'] and error.value.retryable == (status == 429)
+
+
+def test_sdcpp_late_completion_cannot_replace_newer_route(sdcpp_routes, monkeypatch, tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.error import HTTPError
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def serve(req, **kwargs):
+        prompt = json.loads(req.data)['prompt']
+        name = req.full_url.split('/')[-1]
+        calls.append((prompt, name))
+        if prompt == 'older':
+            entered.set()
+            assert release.wait(5)
+        elif name != 'second':
+            raise HTTPError(req.full_url, 404, 'missing', {}, Response(b'no'))
+        return Response(sdcpp_routes)
+
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_PAYLOAD_STYLE', 'a1111')
+    monkeypatch.setattr(backend, 'urlopen_no_redirect', serve)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(backend.generate_sdcpp, 'older', '', 'older')
+        try:
+            assert entered.wait(5)
+            newer = pool.submit(backend.generate_sdcpp, 'newer', '', 'newer')
+            assert Path(newer.result(timeout=5)).read_bytes() == sdcpp_routes
+        finally:
+            release.set()
+        assert Path(older.result(timeout=5)).read_bytes() == sdcpp_routes
+    assert backend.sdcpp_debug_snapshot(False, probe_server=False)['lastTxt2Img']['pathIndex'] == 2
+    assert backend.generate_sdcpp('next', '', 'next')
+    assert calls == [('older', 'first'), ('newer', 'first'), ('newer', 'second'), ('next', 'second')]
+
+
+@pytest.mark.parametrize('bad_cache', [b'{', b'{"pathIndex":2,"style":"openai"}', b'{"pathIndex":-1,"style":"sdcpp"}'])
+def test_sdcpp_receipts_cannot_add_routes_or_break_generation(sdcpp_routes, monkeypatch, bad_cache):
+    from infini_local.services.sdcpp_service import SdcppServerState
+    from urllib.error import HTTPError
+
+    calls = []
+    def serve(req, **kwargs):
+        name = req.full_url.split('/')[-1]
+        calls.append((name, _posted_style(json.loads(req.data))))
+        if name != 'second':
+            raise HTTPError(req.full_url, 404, 'missing', {}, Response(b'missing'))
+        return Response(sdcpp_routes)
+
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_PAYLOAD_STYLE', 'sdcpp')
+    monkeypatch.setattr(backend, 'urlopen_no_redirect', serve)
+    assert backend.generate_sdcpp('a', '', 'a')
+    receipt, = backend.CACHE_DIR.rglob('*.json')
+    receipt.write_bytes(bad_cache)
+    monkeypatch.setattr(backend, 'SDCPP_SERVER_STATE', SdcppServerState())
+    assert backend.generate_sdcpp('b', '', 'b')
+    assert calls == [('first', 'sdcpp'), ('second', 'sdcpp')] * 2
+    # A filesystem failure publishing a hint must not cost another model call.
+    monkeypatch.setattr(backend, 'CACHE_DIR', receipt)
+    assert backend.generate_sdcpp('c', '', 'c')
+    assert backend.generate_sdcpp('d', '', 'd')
+    assert calls[4:] == [('first', 'sdcpp'), ('second', 'sdcpp'), ('second', 'sdcpp')]
+
+
+@pytest.mark.parametrize('status', [403, 404, 503])
+def test_sdcpp_download_failure_is_not_a_txt2img_format_rejection(sdcpp_routes, monkeypatch, status):
+    from urllib.error import HTTPError
+    from infini_local.core.images.errors import ImageBackendError
+    calls = []
+    def serve(req, **kwargs):
+        calls.append(req.get_method())
+        if req.get_method() == 'GET':
+            raise HTTPError(req.full_url, status, 'download error', {}, Response(b'error'))
+        reply = Response(b'{"data":[{"url":"http://offline.invalid/download"}]}')
+        reply.headers = {'Content-Type': 'application/json'}
+        return reply
+
+    monkeypatch.setattr(backend, 'urlopen_no_redirect', serve)
+    with pytest.raises(ImageBackendError, match=str(status)) as error:
+        backend.generate_sdcpp('image', '', 'fixture')
+    assert calls == ['POST', 'GET']
+    assert error.value.retryable == (status == 503)

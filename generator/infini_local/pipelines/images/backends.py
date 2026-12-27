@@ -5,6 +5,7 @@ import json
 import random
 import re
 import time
+from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import Any
 from urllib import error as urlerror
@@ -24,7 +25,7 @@ from infini_local.core.image_dependencies import (
     Image,
 )
 from infini_local.core.images import config as visual_config
-from infini_local.core.images.errors import ImageBackendError, ImageBackendConfigurationError
+from infini_local.core.images.errors import ImageBackendError, ImageBackendConfigurationError, raise_if_image_cancelled
 from infini_local.core.images.config import (
     A1111_HEIGHT,
     A1111_LORA_NAME,
@@ -100,6 +101,7 @@ from infini_local.pipelines.images.prompts import (
 from infini_local.pipelines.transport.http import http_get_json, http_json
 from infini_local.services import (
     sdcpp_backend,
+    sdcpp_routes,
     sdcpp_service,
 )
 from infini_local.services.sdcpp_service import SDCPP_SERVER_STATE
@@ -251,7 +253,7 @@ def sdcpp_effective_extra_args() -> str:
 
 
 def sdcpp_server_is_configured() -> bool:
-    return sdcpp_backend.server_is_configured(_sdcpp_config(), SDCPP_SERVER_COMMAND_TEMPLATE)
+    return sdcpp_backend.server_is_configured(_sdcpp_config(), autostart=SDCPP_SERVER_AUTOSTART)
 
 def http_json_get(url: str, timeout: float = 5, *, deadline: float | None = None) -> Any:
     deadline = min(time.monotonic() + timeout, deadline) if deadline is not None else time.monotonic() + timeout
@@ -263,7 +265,8 @@ def http_json_get(url: str, timeout: float = 5, *, deadline: float | None = None
             return json.loads(raw.decode("utf-8"))
         return raw
 
-def sdcpp_server_is_alive() -> bool:
+def _sdcpp_readiness() -> bool | None:
+    """Return None for a responding server that explicitly reports loading."""
     started = time.monotonic()
     observation: dict[str, Any] = {}
     alive = sdcpp_backend.server_is_alive(SDCPP_SERVER_URL, SDCPP_SERVER_HEALTH_PATHS, timeout=2, observation=observation)
@@ -272,16 +275,34 @@ def sdcpp_server_is_alive() -> bool:
         if started >= SDCPP_SERVER_STATE.last_probe_started:
             SDCPP_SERVER_STATE.last_probe_started = started
             SDCPP_SERVER_STATE.last_probe = observation
-    return alive
+    # A concurrent diagnostic may already have published a different probe.
+    return None if observation.get("loading") else alive
+
+
+def sdcpp_server_is_alive() -> bool:
+    return _sdcpp_readiness() is True
+
 
 def build_sdcpp_server_command() -> tuple[list[str] | str, bool]:
-    return sdcpp_backend.build_server_command(_sdcpp_config(), SDCPP_SERVER_COMMAND_TEMPLATE)
+    cfg = _sdcpp_config()
+    if SDCPP_SERVER_AUTOSTART and not sdcpp_backend.server_is_configured(cfg, autostart=True):
+        raise ValueError("sd.cpp autostart requires a valid HTTP(S) server URL, executable and model")
+    return sdcpp_backend.build_server_command(cfg, SDCPP_SERVER_COMMAND_TEMPLATE)
+
 
 def sdcpp_debug_snapshot(include_log_tail: bool = True, *, probe_server: bool = True) -> dict[str, Any]:
+    configured = sdcpp_server_is_configured()
+    try:
+        command = SDCPP_SERVER_STATE.last_command or sdcpp_backend.stringify_cmd(build_sdcpp_server_command()[0])
+    except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+        # A bad local launch template must not take down the helper's /health.
+        command = ""
+        if SDCPP_SERVER_AUTOSTART:
+            configured = False
     snap = sdcpp_service.debug_snapshot(
         state=SDCPP_SERVER_STATE,
         app_version=APP_VERSION,
-        server_url=SDCPP_SERVER_URL,
+        server_url=sdcpp_backend.diagnostic_url(SDCPP_SERVER_URL),
         server_autostart=SDCPP_SERVER_AUTOSTART,
         show_console=SDCPP_SERVER_SHOW_CONSOLE,
         server_exe=SDCPP_SERVER_EXE,
@@ -297,14 +318,15 @@ def sdcpp_debug_snapshot(include_log_tail: bool = True, *, probe_server: bool = 
         template_repair=sdcpp_backend.repair_command_template(SDCPP_SERVER_COMMAND_TEMPLATE, sdcpp_backend.DEFAULT_COMMAND_TEMPLATE),
         manual_extra_args=SDCPP_SERVER_EXTRA_ARGS,
         effective_extra_args=sdcpp_effective_extra_args(),
-        command=SDCPP_SERVER_STATE.last_command or sdcpp_backend.stringify_cmd(build_sdcpp_server_command()[0]),
+        command=command,
         server_log_file=SDCPP_SERVER_LOG_FILE,
         server_is_alive=sdcpp_server_is_alive() if probe_server else None,
-        server_is_configured=sdcpp_server_is_configured(),
+        server_is_configured=configured,
         tail_text_file=tail_text_file,
         include_log_tail=include_log_tail,
     )
     snap["serverAliveProbed"] = probe_server
+    snap["lastTxt2Img"] = SDCPP_SERVER_STATE.txt2img.last.copy()
     return snap
 
 def ensure_sdcpp_server() -> bool:
@@ -314,12 +336,12 @@ def ensure_sdcpp_server() -> bool:
         state=SDCPP_SERVER_STATE,
         root=STATE_ROOT,
         cache_dir=CACHE_DIR,
-        server_url=SDCPP_SERVER_URL,
+        server_url=sdcpp_backend.diagnostic_url(SDCPP_SERVER_URL),
         server_autostart=SDCPP_SERVER_AUTOSTART,
         startup_timeout=SDCPP_SERVER_STARTUP_TIMEOUT,
         show_console=SDCPP_SERVER_SHOW_CONSOLE,
         server_log_file=SDCPP_SERVER_LOG_FILE,
-        server_is_alive=sdcpp_server_is_alive,
+        server_is_alive=_sdcpp_readiness,
         build_command=build_sdcpp_server_command,
         stringify_cmd=sdcpp_backend.stringify_cmd,
         log_event=log_event,
@@ -341,87 +363,174 @@ def sdcpp_server_payload(prompt: str, negative: str, width: int, height: int, se
         positive_only=zimage_positive_only_enabled(),
     )
 
-def extract_image_from_server_response(raw: bytes, ctype: str, out_path: Path, *, deadline: float | None = None) -> bool:
-    return sdcpp_backend.extract_image_from_response(
-        raw,
-        ctype,
-        out_path,
-        fetch_url=lambda url, timeout: http_binary_get(url, timeout=timeout, deadline=deadline),
-        timeout=SDCPP_SERVER_REQUEST_TIMEOUT,
-    )
+def _sdcpp_http_error(code: int, operation: str) -> ImageBackendError:
+    return ImageBackendError(f"sd.cpp HTTP {code} at {operation}", category="provider_rejected",
+                             retryable=code in {408, 429} or code >= 500)
+
+
+def _download_sdcpp_image(url: str, timeout: int, deadline: float) -> bytes:
+    # The generation POST was accepted. A failed download is not evidence
+    # against that route and must not trigger the entire negotiation again.
+    raise_if_image_cancelled()
+    try:
+        return http_binary_get(url, timeout=timeout, deadline=deadline)
+    except (HttpDeadlineExceeded, CancelledError):
+        raise
+    except urlerror.HTTPError as error:
+        with error:
+            raise _sdcpp_http_error(error.code, "image download") from error
+    except Exception as error:
+        remaining_seconds(deadline)
+        raise ImageBackendError(f"sd.cpp {type(error).__name__} at image download", category="transport", retryable=True) from error
+
+
+def _sdcpp_image_readable(path: Path, *, learning: bool) -> bool:
+    """Never learn a route from a content type, stale file, or corrupt image.
+
+    Raw canvases can exceed the final sprite size limit. Verify PNG integrity
+    without inflating pixels on every warm request. Do the full decode once
+    before promoting a new route. The stage still owns artistic validation.
+    """
+    if Image is None:
+        return False
+    try:
+        with Image.open(path) as image:
+            if image.format != "PNG":
+                image.load()
+                return True
+            image.verify()
+        if learning:
+            with Image.open(path) as image:
+                image.load()
+        return True
+    except OSError as exc:
+        if exc.errno is not None:
+            raise ImageOutputIOError("sd.cpp raw image read failed") from exc
+    except (ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+        pass
+    return False
+
+
+def _try_sdcpp_route(url: str, payload: dict[str, Any], out_path: Path, deadline: float,
+                     route: sdcpp_routes.Route) -> tuple[ImageBackendError | None, bool]:
+    """Return a recoverable failure and whether the route itself was rejected."""
+    label = f"path {route[0]} ({route[1]})"
+    try:
+        req = urlrequest.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json,image/png,*/*"}, method="POST")
+        with urlopen_no_redirect(req, deadline=deadline) as resp:
+            raw = read_with_deadline(resp, deadline=deadline)
+            ctype = resp.headers.get("Content-Type", "")
+        raise_if_image_cancelled()
+        if sdcpp_backend.extract_image_from_response(
+            raw, ctype, out_path, timeout=SDCPP_SERVER_REQUEST_TIMEOUT,
+            fetch_url=lambda url, timeout: _download_sdcpp_image(url, timeout, deadline),
+        ):
+            return None, False
+        return ImageBackendError(f"No image from sd.cpp {label}", category="no_image", retryable=True), True
+    except (ImageBackendError, ImageOutputIOError, HttpDeadlineExceeded, CancelledError):
+        raise
+    except urlerror.HTTPError as error:
+        with error:
+            code = error.code
+        raise_if_image_cancelled()
+        issue = _sdcpp_http_error(code, label)
+        if code in {401, 403, 429}:
+            raise issue from error
+        return issue, code in {400, 404, 405, 410, 415, 422}
+    except Exception as error:
+        return ImageBackendError(f"sd.cpp {type(error).__name__} at {label}", category="transport", retryable=True), False
+
+
+def _refresh_sdcpp_loras(sprite_id: str, deadline: float) -> None:
+    if not _effective_sdcpp_lora_prompt_tags():
+        return
+    try:
+        catalog = http_json_get(SDCPP_SERVER_URL.rstrip("/") + "/sdapi/v1/loras", timeout=5, deadline=deadline)
+        trace_event("step", "SDCPP:lora", "refreshed sd.cpp LoRA cache", {
+            "spriteId": sprite_id, "available": len(catalog) if isinstance(catalog, list) else None,
+        })
+    except urlerror.HTTPError as error:
+        with error:
+            log_event("warn", "sd.cpp LoRA catalog rejected", {"spriteId": sprite_id, "status": error.code})
+        remaining_seconds(deadline)
+    except CancelledError:
+        raise
+    except Exception as exc:
+        # The catalog has its own advisory subdeadline. Never renew the image budget.
+        remaining_seconds(deadline)
+        log_event("warn", "stable-diffusion.cpp LoRA cache refresh failed; continuing with txt2img",
+                  {"spriteId": sprite_id, "error": type(exc).__name__})
+
 
 def generate_sdcpp_server(prompt: str, negative: str, sprite_id: str, preferred_canvas: int = 32, *, output_dir: Path | None = None) -> str:
+    paths = [p if p.startswith("/") else "/" + p for p in (SDCPP_SERVER_TXT2IMG_PATHS or ["/sdapi/v1/txt2img"])]
+    routes = sdcpp_routes.candidates(paths, SDCPP_SERVER_PAYLOAD_STYLE)
+    raise_if_image_cancelled()
     if not ensure_sdcpp_server():
         raise ImageBackendError(
-            "stable-diffusion.cpp server is unavailable: " + str(SDCPP_SERVER_STATE.last_start_error or SDCPP_SERVER_URL),
+            "stable-diffusion.cpp server is unavailable: " + str(SDCPP_SERVER_STATE.last_start_error or sdcpp_backend.diagnostic_url(SDCPP_SERVER_URL)),
             category="unavailable", retryable=False,
         )
     deadline = time.monotonic() + SDCPP_SERVER_REQUEST_TIMEOUT
-    if _effective_sdcpp_lora_prompt_tags():
-        try:
-            catalog = http_json_get(SDCPP_SERVER_URL.rstrip("/") + "/sdapi/v1/loras", timeout=5, deadline=deadline)
-            trace_event("step", "SDCPP:lora", "refreshed sd.cpp LoRA cache", {
-                "spriteId": sprite_id,
-                "available": len(catalog) if isinstance(catalog, list) else None,
-            })
-        except Exception as exc:
-            # Catalog refresh has its own shorter subdeadline. Only exhaustion
-            # of the original image budget is terminal; never reset that budget.
-            remaining_seconds(deadline)
-            # The refresh is advisory: the LoRA tag still travels inside the txt2img
-            # payload, and the server is already verified alive. A transient catalog
-            # failure must not cancel the whole generation attempt.
-            log_event("warn", "stable-diffusion.cpp LoRA cache refresh failed; continuing with txt2img", {"spriteId": sprite_id, "error": repr(exc)})
-    width = SDCPP_WIDTH
-    height = SDCPP_HEIGHT
-    prompt = str(prompt or "")
-    paths = SDCPP_SERVER_TXT2IMG_PATHS or ["/sdapi/v1/txt2img"]
-    styles = [SDCPP_SERVER_PAYLOAD_STYLE] if SDCPP_SERVER_PAYLOAD_STYLE != "auto" else ["a1111", "sdcpp", "openai"]
-    last_failure = None
+    raise_if_image_cancelled()
+    _refresh_sdcpp_loras(sprite_id, deadline)
+    base_url = SDCPP_SERVER_URL.rstrip("/")
     seed = SDCPP_SEED if SDCPP_SEED >= 0 else random.randint(1, 2**31 - 1)
     out_path = (output_dir if output_dir is not None else SPRITE_DIR) / f"{safe_file_part(sprite_id, 'sprite')}_raw_sdcpp_server.png"
-    last_err = ""
-    for path in paths:
-        url = SDCPP_SERVER_URL + (path if path.startswith("/") else "/" + path)
-        for style in styles:
+    history = SDCPP_SERVER_STATE.txt2img
+    serial, preferred = history.begin(CACHE_DIR, routes, url=base_url, paths=paths, style=SDCPP_SERVER_PAYLOAD_STYLE,
+                                      model=SDCPP_MODEL, executable=SDCPP_SERVER_EXE, autostart=SDCPP_SERVER_AUTOSTART)
+    if preferred:
+        routes.remove(preferred)
+        routes.insert(0, preferred)
+
+    # Rebuild the wire for every image, but each dialect only once within this attempt.
+    payloads: dict[str, dict[str, Any]] = {}
+    outcome = "failed"
+    attempts = 0
+    rejected = False
+    failure: ImageBackendError | None = None
+    try:
+        for index, style in routes:
+            raise_if_image_cancelled()
             remaining_seconds(deadline)
-            payload = sdcpp_server_payload(prompt, str(negative or ""), width, height, seed, style)
-            trace_event("step", "SDCPP:txt2img", "trying sd.cpp txt2img endpoint", {
-                "spriteId": sprite_id, "url": url, "style": style, "seed": seed, "width": width, "height": height,
-                "payloadKeys": sorted(payload.keys()),
-            })
-            try:
-                req = urlrequest.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json,image/png,*/*"}, method="POST")
-                t0 = time.time()
-                with urlopen_no_redirect(req, deadline=deadline) as resp:
-                    raw = read_with_deadline(resp, deadline=deadline)
-                    ctype = resp.headers.get("Content-Type", "")
-                if extract_image_from_server_response(raw, ctype, out_path, deadline=deadline) and out_path.exists():
-                    trace_event("step", "SDCPP:txt2img", "sd.cpp image generated", {"spriteId": sprite_id, "path": str(out_path), "ms": int((time.time() - t0) * 1000), "url": url, "style": style, "seed": seed, "contentType": ctype})
-                    log_event("info", "stable-diffusion.cpp server image generated", {"spriteId": sprite_id, "path": str(out_path), "ms": int((time.time() - t0) * 1000), "url": url, "style": style, "seed": seed})
-                    return str(out_path)
-                last_err = f"no image in response from {url} style={style} contentType={ctype} bodyPrefix={raw[:200]!r}"
-                last_failure = ImageBackendError(last_err, category="no_image", retryable=True)
-            except (ImageOutputIOError, HttpDeadlineExceeded):
-                raise
-            except urlerror.HTTPError as e:
-                # The adapter owns every rejected physical response too;
-                # close it before negotiation continues, independent of GC.
-                with e:
-                    last_err = repr(e)
-                last_failure = ImageBackendError(last_err, category="provider_rejected", retryable=e.code in {408, 429} or e.code >= 500)
-                if e.code in {401, 403}:
-                    raise last_failure from e
-                remaining_seconds(deadline)
-            except Exception as e:
-                remaining_seconds(deadline)
-                last_err = repr(e)
-                last_failure = ImageBackendError(last_err, category="transport", retryable=True)
-    trace_event("error", "SDCPP:txt2img", "sd.cpp generation failed", {"spriteId": sprite_id, "error": last_err, "paths": paths, "styles": styles})
-    log_event("warn", "stable-diffusion.cpp server generation failed", {"spriteId": sprite_id, "error": last_err, "paths": paths})
-    if last_failure is not None:
-        raise last_failure
-    return ""
+            if style not in payloads:
+                payloads[style] = sdcpp_server_payload(str(prompt or ""), str(negative or ""), SDCPP_WIDTH, SDCPP_HEIGHT, seed, style)
+            payload = payloads[style]
+            meta = {"spriteId": sprite_id, "pathIndex": index, "style": style, "seed": seed,
+                    "width": SDCPP_WIDTH, "height": SDCPP_HEIGHT, "attempt": attempts + 1}
+            trace_event("step", "SDCPP:txt2img", "trying sd.cpp txt2img endpoint", {**meta, "payloadKeys": sorted(payload)})
+            started = time.monotonic()
+            attempts += 1
+            route = (index, style)
+            issue, incompatible = _try_sdcpp_route(base_url + paths[index - 1], payload, out_path, deadline, route)
+            raise_if_image_cancelled()
+            if issue is None:
+                readable = _sdcpp_image_readable(out_path, learning=route != preferred and len(routes) > 1)
+                outcome = "delivered" if readable else "invalid_image"
+                rejected |= route == preferred and not readable
+                # Keep corrupt raw evidence for the stage's bounded technical retry.
+                meta.update(path=str(out_path), ms=int((time.monotonic() - started) * 1000), outcome=outcome)
+                trace_event("step", "SDCPP:txt2img", "sd.cpp image received", meta)
+                log_event("info", "stable-diffusion.cpp server image received", meta)
+                return str(out_path)
+            rejected |= route == preferred and incompatible
+            remaining_seconds(deadline)
+            # A missing alternate endpoint cannot turn a temporary outage into a terminal refusal.
+            if failure is None or (issue.retryable and not failure.retryable):
+                failure = issue
+        assert failure is not None
+        trace_event("error", "SDCPP:txt2img", "sd.cpp generation failed", {"spriteId": sprite_id, "error": str(failure), "attempts": attempts})
+        log_event("warn", "stable-diffusion.cpp server generation failed", {"spriteId": sprite_id, "error": str(failure)})
+        raise failure
+    except CancelledError:
+        outcome = "cancelled"
+        raise
+    finally:
+        if attempts:
+            history.finish(serial, preferred, route, attempts, outcome, rejected=rejected)
+
 
 def image_api_headers() -> dict[str, str]:
     headers = {"Content-Type": "application/json", "Accept": "application/json,image/png,*/*"}
