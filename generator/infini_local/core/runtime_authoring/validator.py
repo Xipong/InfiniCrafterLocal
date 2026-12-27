@@ -329,6 +329,74 @@ def _event_available(
     return False, event_dependency_descriptors(alternatives), f"{event} requires one exact declared producer alternative on {target_id}", alternatives
 
 
+def _exceeded_volley_limit(count: Any, *limits: Any) -> int | None:
+    """A firing batch reserves all shots at once, independently of child spawn.count."""
+    if type(count) is not int:
+        return None
+    return min((limit for limit in limits if type(limit) is int and 0 < limit < count), default=None)
+
+
+def _nested_param(name: str, source: Mapping[str, Any]) -> Any:
+    value: Any = source
+    for part in name.split("."):
+        value = value.get(part) if isinstance(value, Mapping) else None
+    return value
+
+
+def _validate_volley_option(
+    requirement: RequirementSpec, call: Mapping[str, Any], params: Mapping[str, Any],
+    target_calls: list[dict[str, Any]], calls_by_target: Mapping[str, list[dict[str, Any]]],
+    entities_by_id: Mapping[str, dict[str, Any]], path: str,
+) -> ValidationIssue | None:
+    referenced_id = params.get(requirement.other_param)
+    if (requirement.param not in params or not isinstance(referenced_id, str)
+            or referenced_id not in entities_by_id or referenced_id == call.get("target")):
+        return None  # The reference or missing entity has its own repair boundary.
+    shot_calls = calls_by_target.get(referenced_id, [])
+    allowed: tuple[str, ...] = ()
+    if requirement.kind == "atomic_volley":
+        limit = _exceeded_volley_limit(params[requirement.param], *(
+            row["params"].get("maxActive")
+            for group, fn in ((target_calls, "descendant_limit"), (shot_calls, "projectile_limit"))
+            for row in group if row.get("fn") == fn and isinstance(row.get("params"), Mapping)))
+        if limit is None:
+            return None
+        allowed = tuple(str(i) for i in range(1, limit + 1))
+    else:
+        spawns = [row for row in shot_calls if row.get("fn") == requirement.capability]
+        schema = CAPABILITY_REGISTRY[requirement.capability].provider_variant_schema()["properties"]["params"]
+        if len(spawns) != 1 or strict_schema_errors(spawns[0].get("params"), schema):
+            return None  # Missing/invalid spawn is not permission to change the controller.
+        if (entities_by_id[referenced_id].get("kind") in requirement.any_of
+                and referenced_entity_requirement_satisfied(requirement, referenced_id, calls_by_target)):
+            return None
+    return ValidationIssue(f"{path}.params.{requirement.param}", "incompatible_param_variant",
+                           requirement.message, allowed, (str(call.get("id") or ""), referenced_id))
+
+
+def _validate_referenced_spread(
+    requirement: RequirementSpec, call: Mapping[str, Any], params: Mapping[str, Any], cap: CapabilitySpec,
+    calls_by_target: Mapping[str, list[dict[str, Any]]], entities_by_id: Mapping[str, dict[str, Any]],
+    fns: set[str], path: str,
+) -> ValidationIssue | None:
+    referenced_id = params.get(requirement.other_param)
+    actual = params.get(requirement.param)
+    if requirement.param not in params and requirement.param in cap.params:
+        from infini_local.core.runtime_authoring.technical_lowering import declared_neutral_omissions
+        spec = cap.params[requirement.param]
+        kind = str(entities_by_id.get(str(call.get("target")), {}).get("kind") or "")
+        if spec.omission_condition is None or spec.omission_condition.allows(params, kind, fns):
+            actual = declared_neutral_omissions(cap.name, params).get(requirement.param)
+    for row in calls_by_target.get(str(referenced_id), []):
+        referenced_params = row.get("params")
+        if (row.get("fn") == requirement.capability and isinstance(referenced_params, Mapping)
+                and any(_nested_param(name, referenced_params) is not None for name in requirement.any_of)
+                and actual != requirement.equals):
+            return ValidationIssue(f"{path}.params.{requirement.param}", "incompatible_param_variant",
+                requirement.message, (str(requirement.equals),), (str(call.get("id") or ""), str(referenced_id)))
+    return None
+
+
 def _validate_requirement(
     requirement: RequirementSpec,
     *,
@@ -356,28 +424,13 @@ def _validate_requirement(
     path = f"$.runtimeProgram.calls[{call_index}]"
 
     def nested_param(name: str, source: Mapping[str, Any] = params) -> Any:
-        value: Any = source
-        for part in name.split("."):
-            value = value.get(part) if isinstance(value, Mapping) else None
-        return value
+        return _nested_param(name, source)
+
+    if requirement.kind in {"atomic_volley", "present_param_requires_aimed_shot"}:
+        return _validate_volley_option(requirement, call, params, target_calls, calls_by_target, entities_by_id, path)
 
     if requirement.kind == "referenced_param_presence_requires_value":
-        referenced_id = params.get(requirement.other_param)
-        actual = nested_param(requirement.param)
-        if requirement.param not in params and requirement.param in cap.params:
-            from infini_local.core.runtime_authoring.technical_lowering import declared_neutral_omissions
-            spec = cap.params[requirement.param]
-            kind = str(entities_by_id.get(target_id, {}).get("kind") or "")
-            if spec.omission_condition is None or spec.omission_condition.allows(params, kind, fns):
-                actual = declared_neutral_omissions(cap.name, params).get(requirement.param)
-        for row in calls_by_target.get(str(referenced_id), []):
-            referenced_params = row.get("params")
-            if (row.get("fn") == requirement.capability and isinstance(referenced_params, Mapping)
-                    and any(nested_param(name, referenced_params) is not None for name in requirement.any_of)
-                    and actual != requirement.equals):
-                return ValidationIssue(f"{path}.params.{requirement.param}", "incompatible_param_variant",
-                    requirement.message, (str(requirement.equals),), (str(call.get("id") or ""), str(referenced_id)))
-        return None
+        return _validate_referenced_spread(requirement, call, params, cap, calls_by_target, entities_by_id, fns, path)
 
     if requirement.kind == "enabled_trigger":
         if not any(params.get(name) is True or (type(params.get(name)) in (int, float) and params[name] > 0)

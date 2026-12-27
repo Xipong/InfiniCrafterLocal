@@ -21,6 +21,7 @@ from infini_local.core.runtime_authoring.binding_use_policy import complete_tran
 from infini_local.core.runtime_authoring.capability_registry import (
     BINDING_ACTION_REGISTRY,
     CAPABILITY_REGISTRY,
+    CapabilitySpec,
     ENTITY_KIND_REGISTRY,
     EVENT_CAPABILITIES,
     INPUT_KIND_REGISTRY,
@@ -68,6 +69,20 @@ from infini_local.core.runtime_authoring.repair.facts import (
 )
 from infini_local.core.runtime_authoring.repair.schema import REPAIR_ERROR_POLICY, _new_scope
 from infini_local.core.schema_validation import strict_schema_errors
+
+
+def _inactive_optional(cap: CapabilitySpec, key: str, params: Mapping[str, Any], related: list[str]) -> bool:
+    if key not in cap.params or cap.params[key].required or key not in params:
+        return False
+    for rule in cap.requirements:
+        if rule.param != key:
+            continue
+        selector = params.get(rule.other_param)
+        if rule.kind == "param_only_when" and selector in cap.params[rule.other_param].enum and selector != rule.equals:
+            return True
+        if rule.kind == "present_param_requires_aimed_shot" and selector in related:
+            return True
+    return False
 
 
 def build_runtime_repair_scope(current: Mapping[str, Any], errors: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
@@ -364,11 +379,7 @@ def build_runtime_repair_scope(current: Mapping[str, Any], errors: Iterable[Mapp
                         context[node_namespace].add(node_id)
                     cap = CAPABILITY_REGISTRY.get(str(node_row.get("fn") or ""))
                     if (code == "incompatible_param_variant" and cap is not None
-                            and param_name in cap.params and not cap.params[param_name].required
-                            and any(rule.kind == "param_only_when" and rule.param == param_name
-                                    and _mapping(node_row.get("params")).get(rule.other_param) in cap.params[rule.other_param].enum
-                                    and _mapping(node_row.get("params")).get(rule.other_param) != rule.equals
-                                    for rule in cap.requirements)):
+                            and _inactive_optional(cap, param_name, _mapping(node_row.get("params")), related)):
                         # The selected branch is valid; only its inactive optional
                         # leaf may be removed. Do not thaw the selector or siblings.
                         deletable_call_param_keys.add((node_id, param_name))

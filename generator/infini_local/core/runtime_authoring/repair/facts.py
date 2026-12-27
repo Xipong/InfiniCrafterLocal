@@ -272,12 +272,10 @@ def _capability_dependency_closure(names: Iterable[str]) -> set[str]:
             continue
         out.add(name)
         cap = CAPABILITY_REGISTRY[name]
+        # The registry already separates same-target dependencies from constraints
+        # on referenced children. Do not make a shot's spawn mutable on its emitter.
         pending.extend(value for value in cap.dependencies if value in CAPABILITY_REGISTRY)
         for requirement in cap.requirements:
-            if requirement.capability in CAPABILITY_REGISTRY and requirement.kind not in {
-                "capability_param_absent", "present_param_forbids_capability", "referenced_entity_capability_params", "referenced_entity_without_capability", "referenced_param_presence_requires_value",
-            }:
-                pending.append(requirement.capability)
             if requirement.kind == "capability_group_present":
                 pending.extend(value for value in requirement.any_of if value in CAPABILITY_REGISTRY)
     return out

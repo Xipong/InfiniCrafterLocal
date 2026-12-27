@@ -33,7 +33,7 @@ from infini_local.core.schema_validation import strict_schema_errors
 from infini_local.core.runtime_authoring.technical_lowering import audit_compiler_receipts, _wire_projection_witness
 from infini_local.core.runtime_authoring.validator import (
     MAX_CHILD_DEPTH, MAX_EVENT_SPAWNS_PER_ACTIVATION, MAX_RUNTIME_ENTITIES,
-    _graph_cycle, _has_non_neutral_generated_buff, _max_depth, _motion_composition_issues,
+    _exceeded_volley_limit, _graph_cycle, _has_non_neutral_generated_buff, _max_depth, _motion_composition_issues,
 )
 
 _TARGET_EMISSION = "emit_to_targets_on_event"
@@ -504,24 +504,86 @@ def _validate_target_emission(event: Mapping[str, Any], entities: list[Mapping[s
     valid = reference is not None and child.get("kind") in reference.target_kinds and isinstance(spawn, Mapping)
     if valid:
         assert isinstance(spawn, Mapping)
-        valid = spawn.get("enabled") is True
-        for requirement in cap.requirements:
-            if requirement.kind == "referenced_entity_capability_params":
-                source = CAPABILITY_REGISTRY[requirement.capability]
-                for key, required_value in requirement.equals.items():
-                    spec = source.params[key]
-                    # Requirements are authored values; compare their canonical
-                    # leaf projection, including typed union aliases, to wire.
-                    for projected in spec.projected_fields(required_value, key):
-                        value: Any = spawn
-                        for part in projected.wire_path.split("."):
-                            value = value.get(part) if isinstance(value, Mapping) else None
-                        same_type = (type(value) is type(projected.value)
-                                     or type(value) in (int, float) and type(projected.value) in (int, float))
-                        valid = valid and same_type and value == projected.value
+        valid = all(_matches_spawn_geometry(spawn, rule.equals) for rule in cap.requirements
+                    if rule.kind == "referenced_entity_capability_params")
     if not valid:
         errors.append({"path": f"{path}.entityId", "code": "reference_requirements_unsatisfied",
                        "message": "Target emission needs the exact independent projectile spawn contract declared by its registry reference requirements."})
+
+
+def _matches_spawn_geometry(spawn: Mapping[str, Any], required: Mapping[str, Any]) -> bool:
+    if spawn.get("enabled") is not True:
+        return False
+    # Compare canonical registry projections, including every typed union alias.
+    for key, expected in required.items():
+        spec = CAPABILITY_REGISTRY["spawn"].params[key]
+        for field in spec.projected_fields(expected, key):
+            value: Any = spawn
+            for part in field.wire_path.split("."):
+                value = value.get(part) if isinstance(value, Mapping) else None
+            if type(value) is not type(field.value) and not (type(field.value) is float and type(value) is int):
+                return False
+            if value != field.value:
+                return False
+    return True
+
+
+def _validate_targeting_options(targeting: Mapping[str, Any], controller: Any, kind: str, contract: Any,
+                                path: str, errors: list[dict[str, Any]]) -> None:
+    cap = CAPABILITY_REGISTRY["target_and_fire"]
+    options = {spec.wire_name or name: spec for name, spec in cap.params.items() if not spec.required}
+    present = options.keys() & targeting.keys()
+    if not present:
+        return
+    if (kind not in cap.target_kinds or not isinstance(controller, Mapping)
+            or controller.get("name") != cap.name or type(controller.get("code")) is not int
+            or controller.get("code") != CONTROLLER_OPCODE[cap.name]):
+        errors.append({"path": path, "code": "targeting_extension_owner",
+                       "message": "Explicit targeting options require their registered controller and target kind."})
+    receipts = contract.get("finalWireReceipts") if isinstance(contract, Mapping) else None
+    for name in sorted(present):
+        field = f"{path}.{name}"
+        if isinstance(contract, Mapping):
+            matches = [row for row in receipts if isinstance(row, Mapping) and row.get("fn") == cap.name
+                       and row.get("finalPath") == field.removeprefix("$.")] if isinstance(receipts, list) else []
+            if len(matches) != 1:
+                errors.append({"path": field, "code": "targeting_extension_provenance",
+                               "message": "A present targeting option requires one exact capability receipt."})
+        spec = options[name]
+        errors.extend(strict_schema_errors(targeting[name], spec.wire_schema(), path=field))
+        consumer_error = spec.consumer_value_error(targeting[name], wire_value=True)
+        if consumer_error:
+            errors.append({"code": "consumer_precision_loss", "message": consumer_error, "path": field})
+
+
+def _validate_volley(targeting: Mapping[str, Any], source: Mapping[str, Any], shot: Mapping[str, Any],
+                     path: str, errors: list[dict[str, Any]]) -> None:
+    cap = CAPABILITY_REGISTRY["target_and_fire"]
+    spawn = shot.get("spawn")
+    spawn = spawn if isinstance(spawn, Mapping) else {}
+    parent = source.get("spawn")
+    for rule in cap.requirements:
+        spec = cap.params[rule.param]
+        name = spec.wire_name or rule.param
+        if name not in targeting:
+            continue
+        if rule.kind == "atomic_volley":
+            pool = parent.get("descendantMaxActive") if isinstance(parent, Mapping) else None
+            invalid = _exceeded_volley_limit(targeting[name], pool, spawn.get("maxActive")) is not None
+        elif rule.kind == "referenced_param_presence_requires_value":
+            distribution = spawn.get("velocityDistribution")
+            invalid = (isinstance(distribution, Mapping) and f"velocity.{distribution.get('kind')}" in rule.any_of
+                       and targeting[name] != rule.equals)
+        elif rule.kind == "present_param_requires_aimed_shot":
+            velocity = CAPABILITY_REGISTRY[rule.capability].params["velocity"]
+            speed = spawn.get("speedPxPerTick")
+            invalid = (shot.get("kind") not in rule.any_of or not _matches_spawn_geometry(spawn, rule.equals)
+                       or "velocityDistribution" in spawn or type(speed) not in (int, float) or not speed > 0
+                       or not _wire_projection_witness(velocity, "velocity", "spawn", {"spawn": spawn}))
+        else:
+            continue
+        if invalid:
+            errors.append({"path": f"{path}.{name}", "code": "incompatible_param_variant", "message": rule.message})
 
 
 def _wire_updates(entity: Mapping[str, Any]) -> int | None:
@@ -893,42 +955,14 @@ def validate_runtime_wire(data: Mapping[str, Any]) -> dict[str, Any]:
                 errors.append({"path": f"{entity_path}.targeting.{bias_key}",
                                "code": "invalid_target_bias",
                                "message": "Present target bias must match its current declared domain without coercion or rewriting."})
-            # Declared optional targeting neutrals may remain absent. Present
-            # choices are checked without supplying or rewriting a value.
-            option_names = ("count", "spreadRadians", "targetPolicy", "requireLineOfSight", "hardRange")
-            present_options = set(option_names).intersection(targeting)
-            if present_options and (
-                kind not in CAPABILITY_REGISTRY["target_and_fire"].target_kinds
-                or not isinstance(controller, Mapping)
-                or controller.get("name") != "target_and_fire" or type(controller.get("code")) is not int
-                or controller.get("code") != CONTROLLER_OPCODE["target_and_fire"]
-            ):
-                errors.append({"path": f"$.runtimeProgram.entities[{index}].targeting",
-                               "code": "targeting_extension_owner",
-                               "message": "Explicit targeting options require their registered controller and target kind."})
-            contract = data.get("runtimeContract")
-            if present_options and isinstance(contract, Mapping):
-                receipts = contract.get("finalWireReceipts")
-                receipts = receipts if isinstance(receipts, list) else []
-                for name in sorted(present_options):
-                    final_path = f"runtimeProgram.entities[{index}].targeting.{name}"
-                    matching = [row for row in receipts if isinstance(row, Mapping)
-                                and row.get("fn") == "target_and_fire" and row.get("finalPath") == final_path]
-                    if len(matching) != 1:
-                        errors.append({"path": "$." + final_path, "code": "targeting_extension_provenance",
-                                       "message": "A present targeting option requires one exact capability receipt."})
-            for name in option_names:
-                if name in targeting:
-                    spec = CAPABILITY_REGISTRY["target_and_fire"].params[name]
-                    for error in strict_schema_errors(targeting[name], spec.schema()):
-                        errors.append({**error, "path": f"$.runtimeProgram.entities[{index}].targeting.{name}"})
-                    consumer_error = spec.consumer_value_error(targeting[name])
-                    if consumer_error:
-                        errors.append({"code": "consumer_precision_loss", "message": consumer_error,
-                                       "path": f"$.runtimeProgram.entities[{index}].targeting.{name}"})
+            _validate_targeting_options(targeting, controller, kind, data.get("runtimeContract"),
+                                        f"{entity_path}.targeting", errors)
             child = str(targeting.get("shotEntityId") or "")
-            if child and child not in entity_by_id and child not in {str(row.get("id") or "") for row in entities}:
-                errors.append({"path": f"$.runtimeProgram.entities[{index}].targeting.shotEntityId", "code": "missing_entity_reference", "message": f"Unknown shot entity {child!r}."})
+            shot = next((row for row in entities if row.get("id") == child), None)
+            if shot is not None:
+                _validate_volley(targeting, entity, shot, f"{entity_path}.targeting", errors)
+            elif child or isinstance(controller, Mapping) and controller.get("name") == "target_and_fire":
+                errors.append({"path": f"{entity_path}.targeting.shotEntityId", "code": "missing_entity_reference", "message": f"Unknown shot entity {child!r}."})
         events_raw = entity.get("events")
         if not isinstance(events_raw, list):
             errors.append({"path": f"$.runtimeProgram.entities[{index}].events", "code": "required_array", "message": "Compiled events must be an array."})

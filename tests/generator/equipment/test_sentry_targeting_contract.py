@@ -225,3 +225,192 @@ def test_moving_firing_helper_velocity_modifier_obeys_declared_kinds_and_positio
     orbit.update(id="absolute_orbit", target=controller["target"])
     doc["runtimeProgram"]["calls"].append(orbit)
     assert any(e["code"] == "exclusive_component_conflict" for e in validate_runtime_program(doc)["errors"])
+
+
+def _shot(doc):
+    return next(row for row in doc["runtimeProgram"]["calls"]
+                if row["fn"] == "spawn" and row["target"] == "witness_shot")
+
+
+def _aim_case(fn):
+    doc = build_capability_witness(fn)
+    call = next(row for row in doc["runtimeProgram"]["calls"] if row["fn"] == fn)
+    if fn == "target_and_fire":
+        _shot(doc)["params"]["aim"] = "velocity"
+    if fn == "seek":
+        call["params"].update(target="nearest_npc", searchRange=20, requireLineOfSight=True)
+    else:
+        call["params"]["targetPolicy"] = "boss_first"
+    call["params"]["maxLeadSeconds"] = 0.375
+    return doc, call
+
+
+def _aim_component(wire, fn):
+    member = {"target_and_fire": "targeting", "homing": "homingModifier", "seek": "seek"}[fn]
+    component = next(e[member] for e in wire["runtimeProgram"]["entities"] if e.get(member))
+    return component[0] if fn == "seek" else component
+
+
+@pytest.mark.parametrize("mode", ["json_object", "json_schema"])
+def test_predicted_turret_and_guided_child_survive_real_author_and_exact_receipts(monkeypatch, mode):
+    from repair_test_helpers import provider_roundtrip
+
+    monkeypatch.setattr("infini_local.core.llm_config.LLM_RESPONSE_FORMAT_MODE", mode)
+    request, _, _ = build_initial_author_request({}, {}, "intercept", model_name="test-model")
+    doc, controller = _aim_case("target_and_fire")
+    child = controller["params"]["shotEntity"]
+    for fn in ("seek", "homing"):
+        _, call = _aim_case(fn)
+        call.update(id="child_" + fn, target=child)
+        doc["runtimeProgram"]["calls"].append(call)
+    for call in doc["runtimeProgram"]["calls"]:
+        if call["fn"] == "projectile_collision" and call["target"] == child:
+            call["params"]["updatesPerTick"] = 4
+    source = {key: doc[key] for key in ("name", "category", "runtimeProgram")}
+    restored = provider_roundtrip(source, request["response_format"])
+    wire = compile_runtime_program(restored)
+    assert validate_runtime_wire(wire)["ok"]
+    assert wire["runtimeContract"]["technicalLoweringAudit"]["ok"]
+    for fn in ("seek", "homing", "target_and_fire"):
+        component = _aim_component(wire, fn)
+        assert component["maxLeadTicks"] == 23  # World ticks, never AI updates.
+        if fn != "seek":
+            assert component["targetPolicy"] == "boss_first"
+        receipts = wire["runtimeContract"]["finalWireReceipts"]
+        for field in ("maxLeadTicks", "targetPolicy") if fn != "seek" else ("maxLeadTicks",):
+            receipt, = [r for r in receipts if r.get("fn") == fn and r.get("finalPath", "").endswith("." + field)]
+            assert receipt["value"] == component[field]
+            assert receipt["authoredPath"].endswith(".params." + ("maxLeadSeconds" if field == "maxLeadTicks" else field))
+            missing = deepcopy(wire)
+            missing["runtimeContract"]["finalWireReceipts"].remove(receipt)
+            assert not validate_runtime_wire(missing)["ok"]
+
+
+@pytest.mark.parametrize("fn", ["target_and_fire", "homing", "seek"])
+def test_prediction_requires_bounded_nonzero_integer_horizon_on_wire(fn):
+    doc, call = _aim_case(fn)
+    for seconds, ticks in ((1 / 60, 1), (3, 180)):
+        call["params"]["maxLeadSeconds"] = seconds
+        wire = compile_runtime_program(doc)
+        wire.pop("runtimeContract")
+        assert _aim_component(wire, fn)["maxLeadTicks"] == ticks
+        assert validate_runtime_wire(wire)["ok"]
+    for invalid in [True, None, "1", 0, 0.001, 3.001]:
+        call["params"]["maxLeadSeconds"] = invalid
+        assert not validate_runtime_program(doc)["ok"]
+    for invalid in [True, None, "1", 0, 1.0, 181]:
+        _aim_component(wire, fn)["maxLeadTicks"] = invalid
+        assert not validate_runtime_wire(wire)["ok"]
+    old = compile_runtime_program(build_capability_witness(fn))
+    assert "maxLeadTicks" not in _aim_component(old, fn)
+
+
+@pytest.mark.parametrize("fn", ["target_and_fire", "homing"])
+def test_npc_policy_enum_is_closed_after_delivery(fn):
+    doc, call = _aim_case(fn)
+    for token in ("distance_score", "player_assigned_first", "player_assigned_only", "boss_first", "lowest_life", "highest_life"):
+        call["params"]["targetPolicy"] = token
+        wire = compile_runtime_program(doc)
+        assert _aim_component(wire, fn)["targetPolicy"] == token
+    wire.pop("runtimeContract")
+    for value in (None, "BOSS_FIRST", "lowest_life ", True):
+        call["params"]["targetPolicy"] = _aim_component(wire, fn)["targetPolicy"] = value
+        assert not validate_runtime_program(doc)["ok"]
+        assert not validate_runtime_wire(wire)["ok"]
+
+
+@pytest.mark.parametrize("case", ["cursor", "shift", "zero", "cone", "above", "wrong_kind", "seek_owner"])
+def test_prediction_owns_only_the_incompatible_optional_leaf(case):
+    fn = "seek" if case == "seek_owner" else "target_and_fire"
+    doc, call = _aim_case(fn)
+    if fn == "seek":
+        call["params"].update(target="owner_center")
+        del call["params"]["searchRange"], call["params"]["requireLineOfSight"]
+    else:
+        shot = _shot(doc)["params"]
+        if case == "wrong_kind":
+            next(e for e in doc["runtimeProgram"]["entities"] if e["id"] == "witness_shot")["kind"] = "temporary_helper"
+        else:
+            shot.update({
+                "cursor": {"aim": "cursor"}, "shift": {"offsetBlocks": 1}, "zero": {"velocity": {"speed": 0}},
+                "cone": {"velocity": {"cone": {"minSpeed": 1, "maxSpeed": 20, "halfAngleRadians": 0.1}}},
+                "above": {"position": {"above": "activation_origin", "heightTiles": 2, "activationDelay": 0.2}},
+            }[case])
+    report = validate_runtime_program(doc)
+    scope = build_runtime_repair_scope(doc, report["errors"])
+    assert scope["fieldPermissions"]["calls"] == [{"id": call["id"], "paths": ["params.maxLeadSeconds"]}]
+    assert scope["deletable"]["callParamKeys"] == [{"callId": call["id"], "key": "maxLeadSeconds"}]
+    expected = deepcopy(doc)
+    next(c for c in expected["runtimeProgram"]["calls"] if c["id"] == call["id"])["params"].pop("maxLeadSeconds")
+    candidate = deepcopy(call)
+    candidate["params"].pop("maxLeadSeconds")
+    candidate["params"].update({"count": 4} if fn != "seek" else {"target": "cursor"})
+    patch, audit = filter_repair_patch_scope(doc, {"callsUpsert": [candidate], "note": "remove inactive lead"}, scope)
+    assert audit["ignoredChanges"] and apply_repair_patch(doc, patch) == expected
+    wire = compile_runtime_program(expected)
+    wire.pop("runtimeContract")
+    assert validate_runtime_wire(wire)["ok"]
+    _aim_component(wire, fn)["maxLeadTicks"] = 5
+    assert not validate_runtime_wire(wire)["ok"]
+
+
+@pytest.mark.parametrize("conflict", ["disk", "radial", "pool", "live"])
+def test_impossible_volley_is_refused_before_paid_art_and_only_bad_controller_leaf_can_change(conflict):
+    doc, call = _fixture(count=4, spreadRadians=0.4)
+    if conflict in ("pool", "live"):
+        owner = call["target"] if conflict == "pool" else call["params"]["shotEntity"]
+        doc["runtimeProgram"]["calls"].append({"id": "limit", "target": owner,
+            "fn": "descendant_limit" if conflict == "pool" else "projectile_limit", "params": {"maxActive": 3}})
+        field, value = "count", 3
+    else:
+        velocity = {"maxSpeed": 22.5}
+        if conflict == "radial":
+            velocity["minSpeed"] = 15
+        _shot(doc)["params"].update(velocity={conflict: velocity}, aim="velocity")
+        field, value = "spreadRadians", 0
+    before = deepcopy(doc)
+    report = validate_runtime_program(doc)
+    assert not report["ok"] and doc == before
+    scope = build_runtime_repair_scope(doc, report["errors"])
+    assert scope["fieldPermissions"]["calls"] == [{"id": call["id"], "paths": ["params." + field]}]
+    bad = call["params"][field]
+    call["params"][field] = value
+    wire = compile_runtime_program(doc)
+    wire.pop("runtimeContract")
+    assert validate_runtime_wire(wire)["ok"]
+    _targeting(wire)[field] = bad
+    assert not validate_runtime_wire(wire)["ok"]
+
+
+@pytest.mark.parametrize("mode", ["json_object", "json_schema"])
+@pytest.mark.parametrize("issue", ["spread", "count", "lead"])
+def test_one_gameplay_repair_preserves_a_shared_shot_and_frozen_stats(monkeypatch, mode, issue):
+    from repair_test_helpers import frozen_gameplay_repair
+
+    doc, call = _fixture(count=4, spreadRadians=0.4, targetPolicy="highest_life")
+    shot = _shot(doc)
+    if issue == "spread":
+        shot["params"].update(velocity={"disk": {"maxSpeed": 22.5}}, aim="velocity")
+        key, value = "spreadRadians", 0
+    elif issue == "count":
+        doc["runtimeProgram"]["calls"].append({"id": "pool", "fn": "descendant_limit",
+            "target": call["target"], "params": {"maxActive": 2}})
+        key, value = "count", 2
+    else:
+        call["params"]["maxLeadSeconds"] = 0.5
+        key, value = "maxLeadSeconds", None  # The existing child aims at the cursor.
+    expected = deepcopy(doc)
+    replacement = next(row for row in expected["runtimeProgram"]["calls"] if row["id"] == call["id"])
+    if value is None:
+        del replacement["params"][key]
+    else:
+        replacement["params"][key] = value
+    candidate, foreign = deepcopy(replacement), deepcopy(shot)
+    candidate["params"].update(targetPolicy="distance_score", damageMultiplier=4)
+    foreign["params"].update(aim="facing", velocity={"speed": 3})
+    patch = {"note": "correct only the firing option", "callsUpsert": [candidate, foreign],
+             "realizationReplacement": doc["realization"]}
+    _, _, final = frozen_gameplay_repair(monkeypatch, doc, patch, mode,
+        {"calls": [{"id": call["id"], "paths": ["params." + key]}]}, expected, out_of_scope_response=True)
+    assert _targeting(final)["targetPolicy"] == "highest_life"
+    assert _targeting(final)["damageMultiplier"] == 1

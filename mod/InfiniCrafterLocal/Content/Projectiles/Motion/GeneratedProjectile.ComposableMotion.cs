@@ -117,19 +117,8 @@ public sealed partial class GeneratedProjectile
         Projectile.velocity = target - Projectile.Center; // native integration once, not a second center write
     }
     private NPC? ResolveMotionNpc(float rangePx, bool lineOfSight)
-    {
-        NPC? best = null; float distance = rangePx * rangePx;
-        for (int i = 0; i < Main.maxNPCs; i++) {
-            NPC? npc = Main.npc[i];
-            if (npc is null || !npc.active || !npc.CanBeChasedBy(Projectile)) continue;
-            float d = Vector2.DistanceSquared(Projectile.Center, npc.Center);
-            if (!float.IsFinite(d) || (d > distance || d == distance && best is not null)) continue;
-            if (lineOfSight && !Collision.CanHitLine(Projectile.position, Projectile.width, Projectile.height,
-                npc.position, npc.width, npc.height)) continue;
-            distance = d; best = npc;
-        }
-        return best;
-    }
+        => SelectProjectileTarget(rangePx, lineOfSight, policy: null, allowCoincident: true);
+
     private bool AbsoluteMotionActive()
         => _entity is { } e && (e.Attachment is { } a && MotionWindowActive(a.Window) || e.LashGeometry is not null);
 
@@ -180,7 +169,8 @@ public sealed partial class GeneratedProjectile
                 "owner_center" => owner.Center, "owner_mounted" => owner.MountedCenter,
                 "cursor" => MotionCursorTarget(owner, seek.CursorLeashPx),
                 "nearest_npc" => InfiniRuntimeAuthority.ShouldRunProjectileGameplay(Projectile)
-                    ? ResolveMotionNpc(seek.SearchRangeTiles!.Value * 16f, seek.RequireLineOfSight == true)?.Center : null,
+                    && ResolveMotionNpc(seek.SearchRangeTiles!.Value * 16f, seek.RequireLineOfSight == true) is { } aimNpc
+                    ? NpcAimPoint(aimNpc, seek.MaxSpeed, Projectile.extraUpdates, seek.MaxLeadTicks) : null,
                 _ => null,
             };
             if (target.HasValue) {

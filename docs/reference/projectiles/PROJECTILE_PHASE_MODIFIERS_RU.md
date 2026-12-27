@@ -8,7 +8,7 @@
 |---|---|---|
 | `turn_velocity` | Поворот velocity после motion | Signed world angular rate |
 | `scale_velocity` | Множитель после turn, до homing; optional speed cap | `scalePerUpdate` и `maxSpeed` в блоках/с |
-| `homing` | Ограниченный поворот к ближайшей цели с сохранением скорости | Range в блоках, angular rate в рад/с |
+| `homing` | Ограниченный поворот к выбранной цели с сохранением скорости | Радиус в блоках, скорость поворота в рад/с, упреждение в секундах |
 | `attract_npcs` | Независимое ускорение NPC внутри радиуса | Блоки/с², explicit falloff и maxTargets |
 | `sprite_scale_curve` | Интерполяция визуального размера, не collision | Множители и world-time interval |
 
@@ -36,12 +36,11 @@ World angular rates и ускорение lowerer пересчитывает с 
 
 ## Выбор цели и сетевая сторона
 
-Homing просматривает ограниченный native NPC array и выбирает ближайший
-`CanBeChasedBy(Projectile)` target внутри реального геометрического radius.
-Равные расстояния разрешаются в пользу меньшего NPC slot index. При
-`requireLineOfSight=true` используется native `Collision.CanHitLine` между
-projectile и candidate boxes. Target за стеной исключается до выбора.
-Нет target — нет steering; нет подстановки owner cursor или случайного NPC.
+`homing` по умолчанию выбирает ближайшего допустимого NPC в радиусе `range`.
+Параметр `targetPolicy` меняет приоритет, а `maxLeadSeconds` разрешает
+[упреждение по текущей скорости снаряда](SENTRY_TARGETING_VOLLEY_RU.md).
+При `requireLineOfSight=true` проверяется `Collision.CanHitLine` между
+текущими областями столкновения. Если цели нет, снаряд не доворачивает.
 
 Homing selection выполняет owner/SP через существующий
 `ShouldRunProjectileGameplay`. Изменённая velocity отмечается `netUpdate`.

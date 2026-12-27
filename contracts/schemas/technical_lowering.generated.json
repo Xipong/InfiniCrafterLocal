@@ -225,6 +225,7 @@
         "runtimeProgram.entities[].seek[].cursorLeashPx",
         "runtimeProgram.entities[].seek[].searchRangeTiles",
         "runtimeProgram.entities[].seek[].requireLineOfSight",
+        "runtimeProgram.entities[].seek[].maxLeadTicks",
         "runtimeProgram.entities[].seek[].minimumSpeed",
         "runtimeProgram.entities[].seek[].window.phase",
         "runtimeProgram.entities[].seek[].window.clock",
@@ -1117,6 +1118,8 @@
       "compilerOwner": "infini_local.core.runtime_authoring.compiler::compile_runtime_program",
       "csharpOwner": "Content/Projectiles/Combat/GeneratedProjectile.Modifiers.cs::ApplyHomingModifier",
       "outputs": [
+        "runtimeProgram.entities[].homingModifier.targetPolicy",
+        "runtimeProgram.entities[].homingModifier.maxLeadTicks",
         "runtimeProgram.entities[].homingModifier.rangeTiles",
         "runtimeProgram.entities[].homingModifier.maxTurnRadiansPerUpdate",
         "runtimeProgram.entities[].homingModifier.requireLineOfSight",
@@ -1215,6 +1218,7 @@
         "runtimeProgram.entities[].targeting.count",
         "runtimeProgram.entities[].targeting.spreadRadians",
         "runtimeProgram.entities[].targeting.targetPolicy",
+        "runtimeProgram.entities[].targeting.maxLeadTicks",
         "runtimeProgram.entities[].targeting.requireLineOfSight",
         "runtimeProgram.entities[].targeting.hardRange"
       ]
