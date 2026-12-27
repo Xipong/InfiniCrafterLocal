@@ -5,6 +5,7 @@ from infini_local.core import asset_files
 import json
 from html import escape
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -199,9 +200,8 @@ def _file_check(value: Any) -> dict[str, Any]:
 def _dir_writable_check(path: Path) -> dict[str, Any]:
     try:
         path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".infini_write_probe"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
+        with tempfile.TemporaryFile(dir=path) as probe:
+            probe.write(b"ok")
         return {"path": str(path), "exists": True, "writable": True}
     except Exception as e:
         return {"path": str(path), "exists": path.exists(), "writable": False, "error": repr(e)}
@@ -246,7 +246,6 @@ def visual_doctor_payload(path: str) -> dict[str, Any]:
     role = q.get("role", ["item"])[0]
     health = health_payload()
     backend = str(health.get("imageBackend") or "").lower()
-    sdcpp = sdcpp_debug_snapshot(include_log_tail=not probe) if backend == "sdcpp" else {}
     checks: list[dict[str, Any]] = []
 
     def add(name: str, ok: bool, level: str, message: str, **extra: Any) -> None:
@@ -273,9 +272,29 @@ def visual_doctor_payload(path: str) -> dict[str, Any]:
     add("visual_item_required", bool(health.get("visualRequireItemSprite")), "error" if not health.get("visualRequireItemSprite") else "ok", "Broken/missing item sprites should block craft delivery.")
     add("positive_only_prompt", bool(health.get("zImagePositiveOnly", True)), "warn" if not health.get("zImagePositiveOnly", True) else "ok", "Z-Image should use positive-only prompt contract.")
     add("pillow", bool(health.get("pillowAvailable")), "error" if not health.get("pillowAvailable") else "ok", "Pillow is required for sprite postprocess/keying.")
-    add("sprite_dir_writable", _dir_writable_check(SPRITE_DIR).get("writable", False), "error", "Sprite cache must be writable.", check=_dir_writable_check(SPRITE_DIR))
-    add("cache_dir_writable", _dir_writable_check(CACHE_DIR).get("writable", False), "error", "Cache dir must be writable.", check=_dir_writable_check(CACHE_DIR))
+    for name, directory, label in (
+        ("sprite_dir_writable", SPRITE_DIR, "Sprite cache"),
+        ("cache_dir_writable", CACHE_DIR, "Cache dir"),
+    ):
+        check = _dir_writable_check(directory)
+        add(name, check["writable"], "error", f"{label} must be writable.", check=check)
+
+    probe_payload = None
+    if probe:
+        try:
+            probe_payload = _visual_probe_payload(role=role, prompt=q.get("prompt", [""])[0])
+        except Exception as e:
+            probe_payload = {"ok": False, "error": repr(e)}
+            add("live_sprite_probe", False, "error", "Live sprite probe crashed.", probe=probe_payload)
+        else:
+            ok = bool(probe_payload.get("ok"))
+            add("live_sprite_probe", ok, "ok" if ok else "error", "Live image generation and PNG processing.", probe=probe_payload)
+
+    # A live image request can start sd.cpp and select a new txt2img route.
+    # Observe it once after the request, including when generation failed.
+    sdcpp = {}
     if backend == "sdcpp":
+        sdcpp = sdcpp_debug_snapshot(include_log_tail=not probe)
         managed = sdcpp.get("autostart") is not False
         if managed:
             add("sdcpp_configured", bool(sdcpp.get("serverConfigured")), "error", "Managed sd.cpp requires local server exe/model configuration.")
@@ -293,15 +312,6 @@ def visual_doctor_payload(path: str) -> dict[str, Any]:
                 "error", "Externally managed sd.cpp requires a configured HTTP endpoint, not local model files.")
         add("sdcpp_alive", bool(sdcpp.get("serverAlive")), "warn" if managed else "error",
             "Managed sd.cpp can start on demand." if managed else "Externally managed sd.cpp must already be reachable.")
-
-    probe_payload = None
-    if probe:
-        try:
-            probe_payload = _visual_probe_payload(role=role, prompt=q.get("prompt", [""])[0])
-            add("live_sprite_probe", bool(probe_payload.get("ok")), "error" if not probe_payload.get("ok") else "ok", "Live Z-Image -> postprocess -> PNG probe.", probe=probe_payload)
-        except Exception as e:
-            probe_payload = {"ok": False, "error": repr(e)}
-            add("live_sprite_probe", False, "error", "Live sprite probe crashed.", probe=probe_payload)
 
     errors = [c for c in checks if not c.get("ok") and c.get("level") == "error"]
     warnings = [c for c in checks if not c.get("ok") and c.get("level") == "warn"]

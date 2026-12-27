@@ -23,7 +23,15 @@ Diagnostic manifest и `debug.visualAssetPlan` остаются наблюден
 
 Source owners: [executor](../../../generator/infini_local/pipelines/images/stage.py), [backend adapters](../../../generator/infini_local/pipelines/images/backends.py), [plan](../../../generator/infini_local/pipelines/visual/assets.py), [delivery](../../../generator/infini_local/pipelines/visual/delivery.py), [storage admission](../../../generator/infini_local/storage/world_storage.py), [AssetSync](../../../mod/InfiniCrafterLocal/Common/Services/Assets/GeneratedAssetSyncService.cs), [texture cache](../../../mod/InfiniCrafterLocal/Common/Services/Assets/RuntimeSpriteCache.cs).
 
-sd.cpp: `core/images/config.py` читает настройки и владеет process state/cleanup; единственный `_sdcpp_config()` в `pipelines/images/backends.py` собирает effective runtime config (включая LoRA file → directory/tags). `services/sdcpp_backend.py` владеет command/payload primitives, `sdcpp_service.py` — процессом. Не добавлять параллельный config builder или forwarding helpers без consumer: неиспользуемые command/argv facades удалены. Provider routing, deadlines, retries, cancellation и private output остаются в прежнем рабочем пути.
+## Запуск sd.cpp и выбор формата запроса
+
+`core/images/config.py` читает настройки. `_sdcpp_config()` в `pipelines/images/backends.py` собирает параметры, включая папку и теги LoRA. `services/sdcpp_backend.py` формирует команду и запрос. `services/sdcpp_service.py` управляет процессом и ожиданием готовности. Явный статус загрузки останавливает проверку текущего списка адресов. Генератор ждёт готовности уже запущенного сервера в пределах таймаута запуска. Отмена крафта во время прогрева сохраняет запущенный процесс и исходный срок ожидания.
+
+`INFINI_SDCPP_SERVER_TXT2IMG_PATHS` задаёт пути по порядку. Для каждого пути `INFINI_SDCPP_SERVER_PAYLOAD_STYLE=auto` разрешает последовательно `a1111`, `sdcpp` и `openai`. Явный формат ограничивает перебор. Каждая уникальная пара проверяется максимум один раз за попытку с общим дедлайном. Для форматов с seed значение одинаково в пределах попытки.
+
+`services/sdcpp_routes.py` запоминает номер пути и формат после получения декодируемого изображения. Ключ в `CACHE_DIR/sdcpp-routes-v1` учитывает адрес, список путей, формат, модель, программу и режим запуска. При недоступной записи работает память процесса. Повреждённая запись игнорируется. Старый параллельный ответ не заменяет уже опубликованный результат более позднего запроса. Для диагностики `lastTxt2Img` показывает фактическое число POST за последнюю попытку. Поле `pathIndex` нумеруется с единицы.
+
+При отказе выбранной пары генератор может проверить оставшиеся варианты. 401 и 403 останавливают работу. 429 передаётся исполнителю для ограниченного повтора. Ошибка скачивания уже выданной картинки не запускает перебор форматов. После сетевого сбоя повторяется последний промпт. Уточнение композиции возможно после получения изображения. При отмене параллельной генерации новые запросы и публикации прекращаются на ближайшей проверке отмены. Уже отправленный запрос может дождаться ответа или дедлайна.
 
 <a id="attempts"></a>
 ## Одна попытка, private output и atomic publication
