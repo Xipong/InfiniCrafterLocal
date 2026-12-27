@@ -185,6 +185,56 @@ def test_unknown_image_backend_refuses_publication(offline, monkeypatch):
     assert not requests and not list(root.rglob('*.png'))
 
 
+@pytest.mark.parametrize("reason", ["skipped_disabled_by_settings", "invalid_runtime_visual_role"])
+def test_refused_entity_revokes_its_previous_publication(offline, monkeypatch, reason):
+    _, requests = offline
+    data = generation.maybe_generate_visual_assets(_existing_texture_data("entity"))
+    orb = next(row for row in data["runtimeProgram"]["entities"] if row["id"] == "orb")
+    previous = Path(orb["visual"]["spritePath"])
+    assert previous.name in sync.runtime_asset_files(data)
+    if reason == "skipped_disabled_by_settings":
+        monkeypatch.setattr(generation, "VISUAL_ASSET_MODE", "off")
+    else:
+        orb["visualRole"] = "field"
+    requests.clear()
+
+    updated = generation.maybe_generate_visual_assets(data)
+    visual = orb["visual"]
+    assert len(requests) == 1 and updated["visual"]["spriteStatus"] == "generated"
+    assert visual["spriteStatus"] == reason
+    assert visual["spritePath"] == visual["spriteUrl"] == "" and visual["spriteTechnicalScore"] == 0
+    assert previous.is_file() and previous.name not in sync.runtime_asset_files(updated)
+    manifest_data = json.loads(Path(updated["visual"]["assetManifestPath"]).read_text(encoding="utf-8"))
+    slot = next(row for row in manifest_data["assets"] if row["role"] == "entity:orb")
+    assert not slot["exists"] and not slot.get("file")
+    assert not delivery.visual_delivery_report(updated, check_backend_config=False)["ok"]
+
+
+@pytest.mark.parametrize("field,value", [("spriteStatus", "pending"), ("spritePath", "")])
+def test_baked_item_body_must_be_ready_even_without_vfx_references(offline, field, value):
+    from infini_local.storage import world_storage
+
+    data = generation.maybe_generate_visual_assets(_data([]))
+    assert world_storage.is_deliverable_recipe_payload(data)
+    body = next(row for row in data["runtimeProgram"]["entities"] if row["kind"] == "item_body")
+    assert body["visual"]["assetMode"] == "baked_sprite"
+    body["visual"][field] = value
+    assert data["visual"]["spriteStatus"] == "generated" and Path(data["visual"]["spritePath"]).is_file()
+    report = delivery.visual_delivery_report(data, check_backend_config=False)
+    assert any(row["code"] == "required_entity_sprite_missing" and row["entityId"] == body["id"]
+               for row in report["problems"])
+    assert not world_storage.is_deliverable_recipe_payload(data)
+
+
+def test_optional_absent_item_does_not_create_a_separate_body_job(offline, monkeypatch):
+    monkeypatch.setattr(generation, "IMAGE_BACKEND", "off")
+    monkeypatch.setattr(delivery, "VISUAL_REQUIRE_ITEM_SPRITE", False)
+    data = generation.maybe_generate_visual_assets(_data([]))
+    assert not offline[1] and data["visual"]["spriteStatus"] == "prompt_only"
+    report = delivery.visual_delivery_report(data, check_backend_config=False)
+    assert report["ok"] and not report["requiredItemSprite"]
+
+
 @pytest.mark.parametrize('kind', ['item', 'entity', 'equip_overlay', 'vfx_cutout'])
 def test_exhausted_provider_without_art_cannot_publish_a_replacement(offline, monkeypatch, kind):
     root, _ = offline
@@ -206,6 +256,36 @@ def test_exhausted_provider_without_art_cannot_publish_a_replacement(offline, mo
     attempts = json.loads(data['debug'][prefix + 'SpriteValidation'])
     assert len(attempts) == 2 and all(row['category'] == 'no_image' for row in attempts)
     assert not list(root.rglob('*.png')), 'missing provider art was replaced with invented pixels'
+
+
+@pytest.mark.parametrize("after_bad_png", [False, True])
+def test_transport_retry_preserves_last_attempt_prompt(offline, monkeypatch, after_bad_png):
+    from urllib.error import HTTPError
+
+    requests = []
+    respond = backend.urlopen_no_redirect
+
+    def interrupt(request, **kwargs):
+        requests.append(json.loads(request.data))
+        if after_bad_png and len(requests) == 1:
+            return Response(b"corrupt image")
+        if len(requests) == 1 + int(after_bad_png):
+            raise HTTPError(request.full_url, 503, "offline busy", {}, Response(b"busy"))
+        return respond(request, **kwargs)
+
+    monkeypatch.setattr(backend, "urlopen_no_redirect", interrupt)
+    monkeypatch.setattr(generation, "SPRITE_RETRIES", 1 + int(after_bad_png))
+    data = _data([])
+    path, _, _, status = invoke("item", "transport_retry", data)
+    assert status == "generated" and Path(path).is_file()
+    assert len(requests) == 2 + int(after_bad_png)
+    if after_bad_png:
+        assert requests[0]["prompt"] != requests[1]["prompt"]
+    assert requests[-1] == requests[-2]
+    assert data["debug"]["itemFinalPromptAttempt"] == len(requests) - 1
+    attempts = json.loads(data["debug"]["itemSpriteValidation"])
+    assert attempts[-2]["category"] == "provider_rejected" and attempts[-2]["retryable"]
+    assert attempts[-1]["validation"]["ok"]
 
 
 @pytest.mark.parametrize('kind,content_fault', [
@@ -257,10 +337,12 @@ def test_raw_provider_canvas_above_client_limit_still_processes_to_final_png(off
     assert serve(root, result[0])['raw'] == Path(result[0]).read_bytes()
 
 
-def test_non_io_projection_tail_still_recovers_source_art_with_warning(offline, monkeypatch):
+@pytest.mark.parametrize('kind,prefix', [('item', 'item'), ('entity', 'runtime:projectile'), ('vfx_cutout', 'vfx:grain')])
+def test_post_publication_fault_never_spends_another_image_attempt(offline, monkeypatch, kind, prefix):
     root, requests = offline
     original_trace = generation.trace_event
-    data = _data([])
+    data = _data([_request('grain')])
+    monkeypatch.setattr(generation, 'SPRITE_RETRIES', 1)
 
     def failed_accepted_trace(*args, **kwargs):
         if args[2] == 'sprite accepted':
@@ -268,13 +350,17 @@ def test_non_io_projection_tail_still_recovers_source_art_with_warning(offline, 
         return original_trace(*args, **kwargs)
 
     monkeypatch.setattr(generation, 'trace_event', failed_accepted_trace)
-    result = invoke('entity', 'trace_control', data)
-    assert result[3] == 'generated_warn_invalid'
+    result = invoke(kind, 'trace_control', data)
     assert len(requests) == 1
-    assert asset_files.is_complete_png_file(result[0])
-    attempts = json.loads(data['debug']['runtime:projectileSpriteValidation'])
+    attempts = json.loads(data['debug'][prefix + 'SpriteValidation'])
     assert attempts[0]['validation']['ok'] and attempts[1]['phase'] == 'projection'
-    assert data['debug']['runtime:projectileInvalidGeneratedUsedAsWarn']
+    if kind == 'entity':
+        assert result[3] == 'generated_warn_invalid'
+        assert asset_files.is_complete_png_file(result[0])
+        assert data['debug'][prefix + 'InvalidGeneratedUsedAsWarn']
+    else:
+        assert result[3] == 'failed' and not result[0] and not result[1]
+        assert data['debug'][prefix + 'SpriteFailurePhase'] == 'projection'
 
 
 def test_private_retained_raw_and_stages_are_not_served_or_rostered(offline, monkeypatch):
