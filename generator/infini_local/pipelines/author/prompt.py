@@ -288,27 +288,44 @@ def _share_consumer_constraints(cards: list[dict[str, Any]]) -> dict[str, dict[s
     """
     profiles: dict[str, dict[str, Any]] = {}
     labels: dict[str, str] = {}
+    uses: dict[str, list[dict[str, Any]]] = {}
+    rule_fields = ("consumerConstraint", "x-infini-consumerConstraint",
+                   "projectionConstraints", "x-infini-authorProjection")
+    literal_fields = ("default", "neutral", "x-infini-neutral", "enum", "const")
 
     def visit(value: Any) -> None:
         if isinstance(value, dict):
-            for key in ("consumerConstraint", "x-infini-consumerConstraint",
-                        "projectionConstraints", "x-infini-authorProjection"):
+            for key in rule_fields:
                 constraint = value.get(key)
-                if not isinstance(constraint, dict):
+                # A rule with its own type stays literal to avoid shadowing it
+                # with a parameter type in the shared definition.
+                if not isinstance(constraint, dict) or "type" in constraint:
                     continue
                 identity = json.dumps(constraint, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
                 if identity not in labels:
-                    label = f"numeric{len(labels) + 1}"
+                    label = f"num{len(labels) + 1}"
                     labels[identity] = label
                     profiles[label] = constraint
-                value[key] = labels[identity]
-            for child in value.values():
-                visit(child)
+                    uses[label] = []
+                label = labels[identity]
+                value[key] = label
+                uses[label].append(value)
+            for key, child in value.items():
+                if key not in rule_fields and key not in literal_fields:
+                    visit(child)
         elif isinstance(value, list):
             for child in value:
                 visit(child)
 
     visit(cards)
+    # Inspect every occurrence before editing any card: one parameter can
+    # reference both a storage rule and a projection rule.
+    typed = [label for label, rows in uses.items()
+             if len(rows) > 1 and all(row.get("type") == "number" for row in rows)]
+    for label in typed:
+        profiles[label] = {"type": "number", **profiles[label]}
+        for row in uses[label]:
+            row.pop("type", None)
     return profiles
 
 
@@ -370,7 +387,8 @@ def sharp_engine_fn_catalog_for_llm(*, include_source_units: bool = True) -> dic
     field_guide["consumerConstraintReadingRule"] = (
         "At every parameter depth, consumerConstraint/projectionConstraints "
         "(schema annotations x-infini-consumerConstraint/x-infini-authorProjection) string values refer to "
-        "fieldGuide.consumerConstraints; object values are literal rules."
+        "fieldGuide.consumerConstraints. A referenced definition's type is the parameter type. "
+        "Object values are literal rules."
     )
     for card in capabilities:
         if card["fn"] == "item_stats":

@@ -15,7 +15,10 @@ from infini_local.core.runtime_authoring.validator import validate_runtime_progr
 from infini_local.core.runtime_authoring.wire_validator import validate_runtime_wire
 from infini_local.pipelines.author import request as author
 from infini_local.qa.capability_witnesses import build_capability_witness
+from prompt_packet_helpers import request_dossier
 from repair_test_helpers import gameplay_repair, provider_roundtrip
+from tests.generator.authoring.test_author_request_compaction import _expand_constraint_references
+from tests.generator.runtime.test_source_unit_guidance import _serialized_chat_request
 
 FN = "generated_buff_on_use"
 
@@ -77,16 +80,22 @@ def _buff(final, group=None):
 def test_serialized_author_presence_policy_and_registered_card(monkeypatch, mode, group, value):
     monkeypatch.setattr(llm_config, "LLM_RESPONSE_FORMAT_MODE", mode)
     request, user, _ = author.build_initial_author_request({}, {}, "policy", model_name="offline")
-    request = json.loads(json.dumps(request))
-    card = next(c for c in json.loads(user)["runtimeCapabilityContract"]["catalog"]["capabilities"] if c["fn"] == FN)
+    sent = _serialized_chat_request(monkeypatch, request)
+    packet = request_dossier(sent, declaration=request)
+    assert packet == json.loads(user)
+    catalog = packet["runtimeCapabilityContract"]["catalog"]
+    card = next(c for c in catalog["capabilities"] if c["fn"] == FN)
     spec = CAPABILITY_REGISTRY[FN].params["exhaustionSeconds"]
     assert not spec.required and spec.default is None and spec.neutral is None
-    param = card["params"]['exhaustionSeconds']
+    param = _expand_constraint_references(card["params"]["exhaustionSeconds"],
+                                         catalog["fieldGuide"]["consumerConstraints"])
+    assert param == CAPABILITY_REGISTRY[FN].author_prompt_card()["params"]["exhaustionSeconds"]
+    assert param["optional"] is True
     assert param["type"] == "number" and param["min"] == 0 and param["max"] == 360
     assert "default" not in param and "neutral" not in param
     doc, _ = _policy_fixture(value, group)
     doc = {key: doc[key] for key in ("name", "category", "runtimeProgram")}
-    restored = provider_roundtrip(doc, request["response_format"])
+    restored = provider_roundtrip(doc, sent["response_format"])
     assert validate_runtime_program(restored)["ok"]
     final = json.loads(json.dumps(compile_runtime_program(restored)))
     buff = _buff(final, group)

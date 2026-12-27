@@ -4,11 +4,15 @@
 
 Packet строится из canonical owners без повторного копирования numeric definitions и не меняет authored gameplay:
 
-1. `consumerConstraint` в compact Author card ссылается на packet-local
-   `fieldGuide.consumerConstraints`. Определения выводятся из полных registry
-   правил по literal JSON identity. Новый consumer rule получает отдельное
-   определение; storage, neutral и wireProjection не классифицируются эвристикой.
-   Полные machine/audit cards и `ParamSpec.consumer_value_error` сохраняются.
+1. В карточках Author ссылки `consumerConstraint` и `projectionConstraints`
+   ведут в `fieldGuide.consumerConstraints`. Одинаковые определения объединяются
+   по точному JSON правил реестра. Метки `num1`, `num2` действуют внутри запроса.
+   Если все параметры с одной повторяющейся ссылкой явно имеют `type: number`,
+   это поле хранится в общем определении. Обе ссылки параметра проверяются
+   до переноса поля. Разные или отсутствующие типы не обобщаются. Правило
+   с собственным ключом `type` остаётся целиком в карточке. Значения `default`,
+   `neutral`, `enum` и `const` сохраняются буквально. Полные machine/audit cards
+   и `ParamSpec.consumer_value_error` сохраняются.
 2. `sourceWireUnits` находится в динамической части после родителей. В нём только
    declared numeric wire paths, реально присутствующие в raw parent packets;
    полный namespace и `[]` сохраняются. Значения `0`, `null`, raw floats, tooltips
@@ -52,6 +56,24 @@ PYTHONPATH=generator python tools/diagnostics/measure_llm_request_sizes.py --out
 ```
 
 Скрипт блокирует network/LLM calls и захватывает actual production builders/Chat/Responses/Codex serializers. Он фиксирует SHA256 owners, settings и synthetic-fixture provenance. Размеры wire JSON — не billed tokens, latency, cache hit или качество ответа; optional baseline comparison выполняется через `--repo /path/to/base-checkout` без compatibility grammar в runtime.
+
+### Эффект объединения числовых типов
+
+На каталоге коммита `3f8c997084c9` сравнили исходный запрос и тот же запрос
+только с изменением упаковки числовых правил. В обоих форматах освободилось
+3 434 знака для контекста и 4 050 байт в теле Chat Completions. Досье измерено
+в символах до HTTP-сериализации, тело POST — в байтах UTF-8 после неё.
+
+| Родители | Досье | POST `json_object` | POST `json_schema` |
+| --- | ---: | ---: | ---: |
+| Mining Potion × 2, тест `test_literal_source_tooltip_context_fits_without_clipping` | 220 278 → 216 844 | 284 528 → 280 478 | 384 325 → 380 275 |
+| Workbench и Blade, `vanilla_tool_fixture` | 170 506 → 167 072 | 186 606 → 182 556 | 286 403 → 282 353 |
+
+У Workbench и Blade схема Author сохранила все 90 607 знаков компактного JSON.
+Тело POST Gameplay Repair для отсутствующего `item_use.useStyle` совпало
+побайтно в обоих режимах (32 074 и 58 909 байт соответственно). При расширении
+реестра меняются и каталог, и схема, поэтому эти замеры относятся только
+к указанному набору capabilities.
 
 ## Проверка
 

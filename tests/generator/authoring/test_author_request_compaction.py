@@ -27,11 +27,20 @@ from tests.generator.authoring.test_gameplay_repair_readonly_context import _Cap
 
 def _expand_constraint_references(value, profiles):
     if isinstance(value, dict):
-        return {key: copy.deepcopy(profiles[child])
-                if key in {"consumerConstraint", "x-infini-consumerConstraint",
-                           "projectionConstraints", "x-infini-authorProjection"} and isinstance(child, str)
-                else _expand_constraint_references(child, profiles)
-                for key, child in value.items()}
+        expanded = {}
+        for key, child in value.items():
+            if key in {"consumerConstraint", "x-infini-consumerConstraint",
+                       "projectionConstraints", "x-infini-authorProjection"} and isinstance(child, str):
+                rule = copy.deepcopy(profiles[child])
+                if "type" in rule:
+                    assert "type" not in value
+                    kind = rule.pop("type")
+                    assert expanded.get("type", kind) == kind
+                    expanded["type"] = kind
+                expanded[key] = rule
+            else:
+                expanded[key] = _expand_constraint_references(child, profiles)
+        return expanded
     if isinstance(value, list):
         return [_expand_constraint_references(child, profiles) for child in value]
     return copy.deepcopy(value)
@@ -144,7 +153,14 @@ def test_shared_constraints_expand_to_every_literal_registry_rule_without_mutati
                 assert "consumerConstraint" not in param
                 continue
             references.append(param["consumerConstraint"])
-            assert profiles[param["consumerConstraint"]] == source["consumerConstraint"]
+            rule = profiles[param["consumerConstraint"]]
+            if "type" in rule:
+                assert "type" not in param and "type" not in source["consumerConstraint"]
+                assert rule == {"type": source["type"], **source["consumerConstraint"]}
+            else:
+                assert rule == source["consumerConstraint"]
+    assert any(profile.get("type") == "number" for profile in profiles.values())
+    assert "type" in catalog["fieldGuide"]["consumerConstraintReadingRule"]
     assert set(references) <= set(profiles)
     assert len(profiles) < len(references)
     assert originals == {name: cap.author_prompt_card() for name, cap in CAPABILITY_REGISTRY.items()}
@@ -177,6 +193,44 @@ def test_shared_constraints_expand_to_every_literal_registry_rule_without_mutati
     # The double rule is retained separately; it is not recast as a float32 guard.
     doubles = [value for value in profiles.values() if value.get("storage") == "float64"]
     assert len(doubles) == 1 and doubles[0]["rule"] == "finite_double_no_normalization"
+
+
+def test_shared_number_type_requires_unanimous_explicit_metadata_and_preserves_literal_rules():
+    storage = {"storage": "future", "neutral": 0.0}
+    projection = {"wireProjection": {"multiplier": 7}}
+    literal = {"type": "rule-owned", "neutral": 0}
+    mixed = {"storage": "mixed", "neutral": 0}
+    cards = [
+        {"type": "number", "consumerConstraint": storage, "projectionConstraints": projection},
+        {"type": "number", "consumerConstraint": storage, "optional": True},
+        {"properties": {"rate": {"type": "number", "x-infini-authorProjection": projection}}},
+        {"type": "number", "consumerConstraint": mixed},
+        {"type": "integer", "consumerConstraint": mixed},
+        {"consumerConstraint": mixed},
+        {"type": "number", "consumerConstraint": literal},
+        {"type": "number", "consumerConstraint": literal},
+    ]
+    before = copy.deepcopy(cards)
+    profiles = prompt._share_consumer_constraints(cards)
+    assert profiles[cards[0]["consumerConstraint"]] == {"type": "number", **storage}
+    assert profiles[cards[0]["projectionConstraints"]] == {"type": "number", **projection}
+    assert "type" not in cards[0] and "type" not in cards[1]
+    assert "type" not in cards[2]["properties"]["rate"]
+    assert cards[3]["type"] == "number" and cards[4]["type"] == "integer" and "type" not in cards[5]
+    assert profiles[cards[3]["consumerConstraint"]] == mixed
+    assert cards[6:] == before[6:]
+    assert storage == before[0]["consumerConstraint"] and projection == before[0]["projectionConstraints"]
+    assert json.dumps(_expand_constraint_references(cards, profiles), sort_keys=True) == json.dumps(before, sort_keys=True)
+
+
+def test_constraint_sharing_never_treats_literal_values_as_parameter_metadata():
+    rule = {"storage": "future", "neutral": 0}
+    literal = {"type": "number", "consumerConstraint": rule}
+    cards = [{"type": "object", "default": literal, "enum": [copy.deepcopy(literal)],
+              "neutral": copy.deepcopy(literal), "const": copy.deepcopy(literal)}]
+    before = copy.deepcopy(cards)
+    assert prompt._share_consumer_constraints(cards) == {}
+    assert cards == before
 
 
 @pytest.mark.parametrize("field", ["consumerConstraint", "x-infini-consumerConstraint",
